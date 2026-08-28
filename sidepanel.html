@@ -1,14 +1,14 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>YouTube Digest</title>
+    <title>Bilibili Digest</title>
     <link rel="stylesheet" href="sidepanel.css" />
   </head>
   <body>
     <!-- HEADER -->
-    <!-- Note: the panel's own "YouTube Digest" title is shown by Chrome's side-panel
+    <!-- Note: the panel's own "Bilibili Digest" title is shown by Chrome's side-panel
          title bar, so we don't repeat a logo here. -->
     <div class="header">
       <div class="header-top">
@@ -16,23 +16,24 @@
         <div class="video-info" id="videoInfo" style="display: none">
           <div class="video-title" id="videoTitle"></div>
           <div class="video-channel" id="videoChannel"></div>
+          <div class="video-meta" id="videoMeta"></div>
         </div>
         <button
           class="settings-btn"
           id="settingsBtn"
           type="button"
-          title="Open YouTube Digest settings"
-          aria-label="Open YouTube Digest settings"
+          title="打开 Bilibili Digest 设置"
+          aria-label="打开 Bilibili Digest 设置"
         >
-          Settings
+          设置
         </button>
       </div>
 
       <!-- Tab navigation -->
       <div class="tabs" id="tabsNav" style="display: none">
-        <button class="tab active" data-tab="transcript">Transcript</button>
-        <button class="tab" data-tab="overview">Overview</button>
-        <button class="tab" data-tab="notes">Notes</button>
+        <button class="tab active" data-tab="transcript">字幕</button>
+        <button class="tab" data-tab="overview">概览</button>
+        <button class="tab" data-tab="notes">笔记</button>
       </div>
     </div>
 
@@ -41,10 +42,9 @@
       <!-- WELCOME STATE -->
       <div id="welcomeState" class="welcome-container">
         <div class="welcome-icon">&#9655;</div>
-        <div class="welcome-title">Ready to Digest</div>
+        <div class="welcome-title">准备分析</div>
         <div class="welcome-desc">
-          Navigate to a YouTube video and click the extension icon to get an
-          AI-powered digest.
+          打开一个 Bilibili 视频页面，然后点击扩展图标开始分析。
         </div>
       </div>
 
@@ -52,10 +52,16 @@
       <div id="loadingState" style="display: none">
         <div class="loading-container">
           <div class="loading-bar"></div>
-          <div class="loading-text" id="loadingText">Fetching transcript</div>
+          <div class="loading-text" id="loadingText">正在获取字幕</div>
           <div class="loading-subtext" id="loadingSubtext">
-            Extracting captions from video...
+            正在从视频中提取字幕…
           </div>
+          <button
+            class="error-btn"
+            id="cancelLocalTranscriptionBtn"
+            type="button"
+            style="display: none"
+          >取消本地转写</button>
         </div>
       </div>
 
@@ -63,11 +69,18 @@
       <div id="errorState" style="display: none">
         <div class="error-container">
           <div class="error-icon">&#9888;</div>
-          <div class="error-title" id="errorTitle">Error</div>
+          <div class="error-title" id="errorTitle">发生错误</div>
           <div class="error-message" id="errorMessage">
-            Something went wrong.
+            操作未完成，请稍后重试。
           </div>
-          <button class="error-btn" id="errorBtn">Try Again</button>
+          <button class="error-btn" id="errorBtn">重试</button>
+          <div id="localTranscriptionOffer" style="display: none">
+            <p class="error-message">
+              本地转写会从 0:00 以 1 倍速播放当前分 P，并仅在本机使用 Whisper
+              处理音频。音频不会上传，也不需要转写 API Key。
+            </p>
+            <button class="error-btn" id="localTranscriptionBtn">本地转写当前分 P</button>
+          </div>
         </div>
       </div>
 
@@ -79,20 +92,20 @@
             <div class="section-header transcript-section-header">
               <div class="transcript-header-main">
                 <div class="section-title-wrap">
-                  <div class="section-title">Full Transcript</div>
+                  <div class="section-title">完整字幕</div>
                 </div>
                 <div
                   class="transcript-mode-control"
                   id="transcriptModeControl"
                   role="group"
-                  aria-label="Transcript language"
+                  aria-label="字幕语言"
                 >
                   <button
                     class="transcript-mode-btn active"
                     type="button"
                     data-transcript-mode="original"
                     aria-pressed="true"
-                  >Original</button>
+                  >原文</button>
                   <button
                     class="transcript-mode-btn"
                     type="button"
@@ -102,20 +115,20 @@
                   <button
                     class="transcript-mode-btn"
                     type="button"
-                    data-transcript-mode="bilingual"
+                    data-transcript-mode="en"
                     aria-pressed="false"
-                  >双语</button>
+                  >英文</button>
                   <span
                     class="translation-spinner"
                     id="langSpinner"
-                    aria-label="Translating"
+                    aria-label="正在翻译"
                   ></span>
                 </div>
               </div>
               <div class="transcript-actions">
-                <button class="enhance-btn" id="copyTranscriptBtn">Copy</button>
+                <button class="enhance-btn" id="copyTranscriptBtn">复制</button>
                 <button class="enhance-btn" id="exportTranscriptBtn">
-                  Export
+                  导出
                 </button>
               </div>
             </div>
@@ -127,7 +140,7 @@
         <div class="tab-panel" data-panel="overview">
           <!-- Chapters -->
           <div class="section">
-            <div class="section-title">Chapters</div>
+            <div class="section-title">章节</div>
             <ul class="chapter-list" id="chapterList">
               <li
                 class="chapter-item"
@@ -137,14 +150,14 @@
                   border-color: var(--border);
                 "
               >
-                Chapters will appear here
+                章节将在这里显示
               </li>
             </ul>
           </div>
 
           <!-- Key Quotes -->
           <div class="section">
-            <div class="section-title">Key Quotes</div>
+            <div class="section-title">重点引用</div>
             <div id="quotesList">
               <div
                 class="quote-item"
@@ -155,7 +168,7 @@
                 "
               >
                 <div class="quote-text" style="font-style: normal">
-                  Quotes will be extracted when you view this tab...
+                  打开此标签页后将提取重点引用…
                 </div>
               </div>
             </div>
@@ -166,28 +179,26 @@
         <div class="tab-panel" data-panel="notes">
           <div class="section">
             <div class="section-header">
-              <div class="section-title">Saved Notes</div>
+              <div class="section-title">已保存笔记</div>
               <div class="notes-filter">
                 <button
                   class="enhance-btn active"
                   id="notesFilterThis"
                   aria-pressed="true"
                 >
-                  This Video
+                  当前视频
                 </button>
                 <button
                   class="enhance-btn"
                   id="notesFilterAll"
                   aria-pressed="false"
                 >
-                  All Notes
+                  全部笔记
                 </button>
               </div>
             </div>
             <p class="notes-intro" id="notesIntro">
-              Move your mouse over the video and click the 📝 Note button to
-              save timestamped notes, or press the "n" key while the video is
-              focused.
+              悬停在播放器上并点击右上角 📝 笔记，或在未输入文字时按 “N”，即可保存当前字幕和时间点。
             </p>
             <div id="notesList"></div>
           </div>
@@ -201,10 +212,13 @@
       id="followPlaybackBtn"
       style="display: none"
     >
-      Follow playback
+      跟随播放
     </button>
 
     <script src="settings.js"></script>
+    <script src="bilibili-adapter.js"></script>
+    <script src="digest-request-gate.js"></script>
+    <script src="digest-cache-policy.js"></script>
     <script src="sidepanel.js"></script>
   </body>
 </html>

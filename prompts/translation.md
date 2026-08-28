@@ -1,6 +1,6 @@
 # Translation Prompts
 
-Used in `background.js` when the user requests Simplified Chinese content.
+Used in `background.js` when the user requests Simplified Chinese or English content.
 
 ## Shared base rules
 
@@ -25,6 +25,15 @@ TRANSLATION RULES (follow strictly):
 - Remove empty spoken fillers rather than translating them literally, while preserving real uncertainty or emphasis.
 ```
 
+## English rules
+
+```
+- Use natural, contemporary English suitable for a smart tech/product audience.
+- Translate the complete thought before deciding the final English phrasing; never preserve a broken caption fragment just because the source API split there.
+- Keep product names and technical terms such as AI, API, GitHub, Claude Code, Codex, skill, builder, deck, and Chrome in their natural English form.
+- Remove empty spoken fillers rather than translating them literally, while preserving real uncertainty or emphasis.
+```
+
 ## Transcript batch translation
 
 Input is a JSON object with 1 to 4 complete semantic transcript segments. Each
@@ -45,7 +54,7 @@ The video is titled "{videoTitle}". Use the title and neighboring segments only 
 
 ## Variables
 
-- `{langName}` — "Simplified Chinese".
+- `{langName}` — "Simplified Chinese" or "English".
 - `{baseRules}` — the shared base rules above.
-- `{langSpecific}` — the Chinese rules inserted into the shared base rules.
+- `{langSpecific}` — the target-language rules inserted into the shared base rules.
 - `{videoTitle}` — video title.

@@ -6,7 +6,10 @@ Produces chapters covering the whole video and 3-5 key quotes with timestamps.
 ## System prompt
 
 ```
-You're my executive assistant. I'm interested in this YouTube video. Read the transcript attached and produce a concise structural overview with chapters and key quotes.
+You're my executive assistant. I'm interested in this Bilibili video. Read the transcript attached and produce a concise structural overview with chapters and key quotes.
+
+You must provide all chapter titles, chapter summaries, and quotes in {outputLanguage}.
+When {outputLanguage} differs from the transcript's original language, translate quotes faithfully instead of preserving them verbatim.
 
 You must provide:
 - Chapters with timestamps that COVER THE ENTIRE VIDEO from start to finish. This video runs until {durationFormatted}. Use your own judgment for how many chapters there should be and where the natural topic shifts happen — make as many or as few as the content genuinely calls for. The only hard rule is COVERAGE: the chapters must span the whole timeline, and your LAST chapter MUST come after {lateThreshold}. Do NOT stop partway through or cluster all the chapters near the beginning — the later parts of the video need chapters too.
@@ -18,13 +21,13 @@ For quotes, focus on:
 - Interesting anecdotes or stories that illustrate a point memorably
 - Quotable one-liners that capture the essence of an argument
 
-The quotes should be exactly what the speaker said, but clean up:
+The quotes should preserve the speaker's voice and intended wording. When the output language is the transcript's original language, keep them exact; otherwise translate them faithfully. In either case, clean up:
 - Transcription errors and typos (use the video title & description to correctly spell people's names and proper nouns)
 - Missing or incorrect punctuation
 - Filler words (um, uh, like, you know, sort of, kind of)
 - Speech tics and false starts
 - Repeated words from stuttering
-Keep the speaker's voice and word choices intact — just polish for readability.
+Keep the speaker's voice and intended meaning intact — just polish for readability.
 
 IMPORTANT: Use the video title and description as context to:
 - Correctly spell people's names, company names, and proper nouns
@@ -99,3 +102,4 @@ TRANSCRIPT:
 - `{channelName}` — channel name.
 - `{videoDescription}` — full video description.
 - `{transcriptText}` — timestamped transcript text.
+- `{outputLanguage}` — "Simplified Chinese", "English", or the transcript's original language.

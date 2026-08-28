@@ -1,7 +1,7 @@
 /**
  * SIDE PANEL LOGIC
  *
- * Handles the UI for YouTube Digest: video detection, transcript analysis,
+ * Handles the UI for Bilibili Digest: video detection, transcript analysis,
  * rendering results, and export features.
  */
 
@@ -15,25 +15,32 @@ const debugLog = (...args) => {
 // ============================================================
 
 let currentVideoId = null;
+const digestRequestGate = BilibiliDigestRequestGate.create();
+const tabCheckGate = BilibiliDigestRequestGate.create();
 let currentVideoUrl = null;
+let currentVideoContext = null;
 let currentAnalysis = null;
+let currentAnalysisLanguage = null;
 let currentTranscript = null;
 let currentTranscriptText = null; // Plain text (for display/export)
 let currentTranscriptTimestamped = null; // With timestamps for AI analysis
 let currentTranscriptLanguage = null;
+let currentTranscriptSource = null;
 let currentVideoTitle = "";
 let currentChannelName = "";
 let currentVideoDescription = "";
 let currentVideoDuration = 0;
 let isAnalysisLoading = false; // Track if analysis is in progress
-let youtubeTabId = null; // Store the YouTube tab ID for reliable messaging
+let bilibiliTabId = null; // Store the Bilibili tab ID for reliable messaging
 let errorAction = null;
+let activeLocalTranscriptionJobId = null;
 
 // --- Translation state ---
 // The public transcript control intentionally supports only the original
 // subtitles, Chinese, and an aligned source + Chinese view.
 let currentTranscriptMode = "original";
 let translationGeneration = 0; // Invalidates responses from older UI modes/videos.
+let analysisGeneration = 0; // Invalidates analysis responses from older language modes.
 let translationWorkCount = 0;
 let transcriptScrollObserver = null;
 // Stable keys include the video, source mode, language, and semantic segment ID.
@@ -60,7 +67,7 @@ function sendTranslationMessage(message) {
       finish(
         reject,
         new Error(
-          "Translation request timed out after 130 seconds. Please Retry.",
+          "翻译请求在 130 秒后超时，请重试。",
         ),
       );
     }, TRANSLATION_MESSAGE_TIMEOUT_MS);
@@ -139,7 +146,7 @@ function splitOversizedThought(text, maxChars) {
 /**
  * Reconstructs complete sentences across raw caption boundaries. Each segment
  * keeps the timestamp of the first caption that contributed text. Character
- * and time limits prevent a malformed Supadata entry from becoming one giant
+ * and time limits prevent a malformed subtitle entry from becoming one giant
  * row while punctuation remains the preferred boundary.
  */
 function groupTranscriptEntries(entries, limits = TRANSCRIPT_SEGMENT_LIMITS) {
@@ -237,22 +244,21 @@ document.addEventListener("DOMContentLoaded", async () => {
     action: "checkConfig",
   });
 
-  if (!configStatus.hasSupadataKey || !configStatus.hasAiKey) {
-    showConfigError(configStatus);
-    return;
-  }
+  // Native Bilibili subtitles remain usable without a DeepSeek key. The key is
+  // required only when the user requests AI analysis, explanation, translation,
+  // or note cleanup.
 
   await checkCurrentTab();
 });
 
-// Listen for messages from the Digest button on YouTube page
+// Listen for messages from the Digest button on a Bilibili page.
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === "startDigestFromButton") {
     // Load the digest for the current video. Served from cache when we've
     // seen this video before (no API calls); fetched fresh otherwise.
     // (This used to force-clear the cache on every click, which silently
     // burned a transcript credit + analysis tokens per click.)
-    checkCurrentTab();
+    checkCurrentTab(message.tabId);
     sendResponse({ success: true });
   }
   if (message.action === "transcriptProgress") {
@@ -268,6 +274,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     loadNotes(filterAll ? null : currentVideoId);
     sendResponse({ success: true });
   }
+  if (message.action === "localTranscriptProgress") {
+    const phase = message.phase === "transcribing" ? "正在本地转写" : "正在本地采集音频";
+    updateLoading(phase, `已完成 ${message.completedChunks || 0} 个音频片段。`);
+    sendResponse({ success: true });
+  }
+  if (message.action === "localTranscriptReady") {
+    const result = message.transcript;
+    setLocalTranscriptionActive(null);
+    if (!result?.success) {
+      showLocalTranscriptionOffer(result?.message || "本地转写没有生成可用逐字稿。");
+      sendResponse({ success: false });
+      return false;
+    }
+    currentTranscript = result.transcript;
+    currentTranscriptText = result.transcriptText;
+    currentTranscriptTimestamped = result.transcriptTextTimestamped;
+    currentTranscriptLanguage = result.language || null;
+    currentTranscriptSource = "local-whisper";
+    renderTranscript();
+    showState("results");
+    setupExplainFeature();
+    saveToCache(currentVideoId).catch(() => {});
+    sendResponse({ success: true });
+  }
   return false;
 });
 
@@ -275,14 +305,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 // FOLLOW THE ACTIVE TAB
 // ============================================================
 // The panel watches which tab is in front of it and reacts:
-//   - Front tab is NOT YouTube  -> the panel closes itself (window.close()).
+//   - Front tab is NOT Bilibili -> the panel closes itself (window.close()).
 //     We do this OURSELVES rather than relying only on the background
 //     script's per-tab enable/disable, because Chrome doesn't reliably
 //     apply per-tab panel state to tabs spawned in unusual ways (e.g. a
 //     link opened from another app) — which let the panel linger on
-//     non-YouTube pages.
-//   - Front tab IS YouTube but on a different video -> refresh the digest.
-//     YouTube is a single-page app (clicking a video swaps content without
+//     non-Bilibili pages.
+//   - Front tab IS Bilibili but on a different video -> refresh the digest.
+//     Bilibili is a single-page app (clicking a video swaps content without
 //     a reload), so we track URL changes; startDigest() caches per video,
 //     making re-checks instant and free for already-digested videos.
 //
@@ -296,7 +326,7 @@ chrome.windows.getCurrent().then((w) => {
 });
 
 function scheduleDigestRefresh() {
-  // Small delay lets YouTube finish rendering the new video's title and
+  // Small delay lets Bilibili finish rendering the new video's title and
   // description before we read them. Also collapses rapid-fire URL events
   // into a single refresh.
   clearTimeout(navigationRefreshTimer);
@@ -311,25 +341,25 @@ function panelIsShowingResults() {
 }
 
 /**
- * Reacts to the URL now in front of the panel: close on non-YouTube,
+ * Reacts to the URL now in front of the panel: close on non-Bilibili,
  * refresh the digest when the video changed.
  */
 function handleFrontTabUrl(url) {
-  if (!(url || "").startsWith("https://www.youtube.com")) {
-    // Panel is a YouTube-only tool — remove itself from non-YouTube tabs.
+  const nextVideo = BilibiliAdapter.parseVideoUrl(url || "");
+  if (!nextVideo) {
+    // Panel is a Bilibili-only tool — remove itself from non-Bilibili tabs.
     window.close();
     return;
   }
 
-  const newVideoId = extractVideoId(url);
   // Refresh when the video changed, or when we're not currently showing
   // results (e.g. user went home, then clicked back into the same video).
-  if (newVideoId !== currentVideoId || !panelIsShowingResults()) {
+  if (nextVideo.bvid !== currentVideoContext?.bvid || !panelIsShowingResults()) {
     scheduleDigestRefresh();
   }
 }
 
-// Fires when a tab's URL changes — including YouTube's no-reload navigation.
+// Fires when a tab's URL changes — including Bilibili's no-reload navigation.
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (!changeInfo.url || !tab.active) return;
   if (panelWindowId !== null && tab.windowId !== panelWindowId) return;
@@ -362,14 +392,20 @@ function setupEventListeners() {
       errorAction();
       return;
     }
-    if (currentVideoId) {
-      startDigest(currentVideoId, currentVideoUrl);
+    if (currentVideoContext) {
+      startDigest(currentVideoContext);
     }
   });
 
   document.getElementById("settingsBtn")?.addEventListener("click", () => {
     chrome.runtime.sendMessage({ action: "openOptions" });
   });
+  document
+    .getElementById("localTranscriptionBtn")
+    ?.addEventListener("click", startLocalTranscriptionAfterConsent);
+  document
+    .getElementById("cancelLocalTranscriptionBtn")
+    ?.addEventListener("click", cancelActiveLocalTranscription);
 
   // Transcript actions
   document
@@ -423,111 +459,122 @@ function setNotesFilter(showAll) {
 // VIDEO DETECTION
 // ============================================================
 
-async function checkCurrentTab() {
+async function getBilibiliPageContext(tabId) {
   try {
-    // Try multiple strategies to find the YouTube tab
-    let tab = null;
-
-    // Strategy 1: Active tab in last focused window
-    let tabs = await chrome.tabs.query({
-      active: true,
-      lastFocusedWindow: true,
+    return await chrome.tabs.sendMessage(tabId, {
+      action: "getBilibiliContext",
     });
-    if (tabs[0]?.url?.includes("youtube.com")) {
-      tab = tabs[0];
+  } catch (error) {
+    if (!String(error?.message || error).includes("Receiving end does not exist")) {
+      throw error;
     }
 
-    // Strategy 2: Any active YouTube tab
+    const injected = await chrome.runtime.sendMessage({
+      action: "ensureBilibiliContentScript",
+      tabId,
+    });
+    if (!injected?.success) {
+      throw new Error(injected?.error || "无法加载 Bilibili 页面支持。");
+    }
+
+    return chrome.tabs.sendMessage(tabId, { action: "getBilibiliContext" });
+  }
+}
+
+async function getBilibiliVideoContext(tab) {
+  const result = await chrome.runtime.sendMessage({
+    action: "getBilibiliVideoContext",
+    url: tab.url,
+  });
+  if (result?.success) return result;
+  throw new Error(result?.error || "无法读取当前 Bilibili 视频。");
+}
+
+async function checkCurrentTab(preferredTabId) {
+  const tabCheckRequest = tabCheckGate.begin();
+  try {
+    let tab = null;
+    if (Number.isInteger(preferredTabId)) {
+      const preferredTab = await chrome.tabs.get(preferredTabId);
+      if (!tabCheckGate.isCurrent(tabCheckRequest)) return;
+      if (BilibiliAdapter.parseVideoUrl(preferredTab.url || "")) {
+        tab = preferredTab;
+      }
+    }
+    let tabs = [];
     if (!tab) {
       tabs = await chrome.tabs.query({
-        url: "https://www.youtube.com/*",
+        active: true,
+        lastFocusedWindow: true,
+      });
+      if (!tabCheckGate.isCurrent(tabCheckRequest)) return;
+      tab = tabs.find((candidate) =>
+        BilibiliAdapter.parseVideoUrl(candidate?.url || ""),
+      );
+    }
+    if (!tab) {
+      tabs = await chrome.tabs.query({
+        url: "https://www.bilibili.com/video/*",
         active: true,
       });
-      if (tabs[0]) tab = tabs[0];
+      if (!tabCheckGate.isCurrent(tabCheckRequest)) return;
+      tab = tabs[0] || null;
     }
-
-    // Strategy 3: Any YouTube tab (last resort)
     if (!tab) {
-      tabs = await chrome.tabs.query({ url: "https://www.youtube.com/*" });
-      if (tabs[0]) tab = tabs[0];
+      tabs = await chrome.tabs.query({ url: "https://www.bilibili.com/video/*" });
+      if (!tabCheckGate.isCurrent(tabCheckRequest)) return;
+      tab = tabs[0] || null;
     }
 
-    debugLog("[YouTube Digest Panel] Found tab:", tab?.id, tab?.url);
-
-    if (!tab?.url) {
+    if (!tab?.id || !BilibiliAdapter.parseVideoUrl(tab.url || "")) {
       showState("welcome");
       return;
     }
 
-    // Store the tab ID for reliable messaging later
-    youtubeTabId = tab.id;
-
-    const videoId = extractVideoId(tab.url);
-
-    if (videoId) {
-      currentVideoUrl = tab.url;
-
-      try {
-        // Route through background script for reliable message passing
-        const result = await chrome.runtime.sendMessage({
-          action: "relayToContent",
-          payload: { action: "getVideoInfo" },
-        });
-        debugLog("[YouTube Digest Panel] getVideoInfo result:", result);
-        if (result.success && result.response) {
-          currentVideoTitle = result.response.title || "";
-          currentChannelName = result.response.channelName || "";
-          currentVideoDescription = result.response.description || "";
-          currentVideoDuration = result.response.duration || 0;
-        }
-      } catch (e) {
-        console.error("[YouTube Digest Panel] getVideoInfo error:", e);
-        currentVideoTitle = "";
-        currentChannelName = "";
-        currentVideoDescription = "";
-        currentVideoDuration = 0;
-      }
-
-      startDigest(videoId, tab.url);
-    } else {
-      showState("welcome");
-    }
+    bilibiliTabId = tab.id;
+    const context = await getBilibiliVideoContext(tab);
+    if (!tabCheckGate.isCurrent(tabCheckRequest)) return;
+    const video = context.video;
+    currentVideoTitle = video.title;
+    currentChannelName = video.channelName;
+    currentVideoDescription = video.description;
+    currentVideoDuration = video.duration;
+    renderVideoInfo(video);
+    await startDigest(video);
   } catch (error) {
     console.error("Tab check error:", error);
     showState("welcome");
   }
 }
 
-function extractVideoId(url) {
-  try {
-    const urlObj = new URL(url);
+function formatVideoDuration(seconds) {
+  const totalSeconds = Math.max(0, Math.floor(Number(seconds) || 0));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const remainder = totalSeconds % 60;
+  return hours
+    ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}`
+    : `${minutes}:${String(remainder).padStart(2, "0")}`;
+}
 
-    if (
-      urlObj.hostname.includes("youtube.com") &&
-      urlObj.searchParams.has("v")
-    ) {
-      return urlObj.searchParams.get("v");
-    }
-
-    if (urlObj.hostname === "youtu.be") {
-      return urlObj.pathname.slice(1);
-    }
-
-    if (urlObj.pathname.startsWith("/embed/")) {
-      return urlObj.pathname.split("/")[2];
-    }
-
-    return null;
-  } catch {
-    return null;
-  }
+function renderVideoInfo(video) {
+  const videoInfo = document.getElementById("videoInfo");
+  document.getElementById("videoTitle").textContent = video.title || "当前 Bilibili 视频";
+  document.getElementById("videoChannel").textContent = video.channelName || "";
+  const partLabel = `P${video.part || 1}`;
+  const durationLabel = formatVideoDuration(video.duration);
+  document.getElementById("videoMeta").textContent = `${partLabel} · ${durationLabel}`;
+  videoInfo.style.display = "block";
 }
 
 // ============================================================
 // DIGEST PIPELINE
 // ============================================================
 
-async function startDigest(videoId, videoUrl) {
+async function startDigest(video) {
+  const videoId = BilibiliAdapter.createVideoKey(video);
+  const videoUrl = video.canonicalUrl;
+  const request = digestRequestGate.begin(videoId);
   // Check if we already have this video loaded in memory
   if (videoId === currentVideoId && currentAnalysis) {
     showState("results");
@@ -543,15 +590,19 @@ async function startDigest(videoId, videoUrl) {
 
   // Check cache for this video
   const cached = await loadFromCache(videoId);
+  if (!digestRequestGate.isCurrent(request)) return;
   if (cached) {
     debugLog("Loading from cache:", videoId);
     currentVideoId = videoId;
     currentVideoUrl = videoUrl;
+    currentVideoContext = video;
     currentAnalysis = cached.analysis || null;
+    currentAnalysisLanguage = cached.analysisLanguage || "the transcript's original language";
     currentTranscript = cached.transcript;
     currentTranscriptText = cached.transcriptText;
     currentTranscriptTimestamped = cached.transcriptTimestamped;
     currentTranscriptLanguage = cached.transcriptLanguage || null;
+    currentTranscriptSource = cached.transcriptSource || "native";
     isAnalysisLoading = false;
 
     // Restore semantic-segment translations from persistent storage.
@@ -561,18 +612,13 @@ async function startDigest(videoId, videoUrl) {
       }
     }
 
-    if (currentVideoTitle || currentChannelName) {
-      const videoInfo = document.getElementById("videoInfo");
-      document.getElementById("videoTitle").textContent = currentVideoTitle;
-      document.getElementById("videoChannel").textContent = currentChannelName;
-      videoInfo.style.display = "block";
-    }
+    renderVideoInfo(video);
 
     // Always render transcript first
     renderTranscript();
 
     // Render analysis if we have it cached
-    if (currentAnalysis) {
+    if (currentAnalysis && currentAnalysisLanguage === getAnalysisOutputLanguage()) {
       renderAnalysisResults(currentAnalysis);
       highlightMomentsOnPage(currentAnalysis.keyMoments);
     }
@@ -591,38 +637,35 @@ async function startDigest(videoId, videoUrl) {
 
   currentVideoId = videoId;
   currentVideoUrl = videoUrl;
+  currentVideoContext = video;
   currentAnalysis = null;
+  currentAnalysisLanguage = null;
   currentTranscript = null;
   currentTranscriptText = null;
   currentTranscriptTimestamped = null;
   currentTranscriptLanguage = null;
+  currentTranscriptSource = null;
   isAnalysisLoading = false;
 
-  if (currentVideoTitle || currentChannelName) {
-    const videoInfo = document.getElementById("videoInfo");
-    document.getElementById("videoTitle").textContent = currentVideoTitle;
-    document.getElementById("videoChannel").textContent = currentChannelName;
-    videoInfo.style.display = "block";
-  }
+  renderVideoInfo(video);
 
   showState("loading");
-  updateLoading("Fetching transcript", "");
+  updateLoading("正在获取字幕", "");
 
   const transcriptResult = await chrome.runtime.sendMessage({
     action: "fetchTranscript",
-    videoId: videoId,
+    video,
+    tabId: bilibiliTabId,
   });
+  if (!digestRequestGate.isCurrent(request)) return;
 
   if (!transcriptResult.success) {
-    if (transcriptResult.error === "NO_SUPADATA_KEY") {
-      showError(
-        "API key missing",
-        "Add your Supadata API key in YouTube Digest Settings.",
-      );
+    if (transcriptResult.error === "NO_TRANSCRIPT") {
+      showLocalTranscriptionOffer(transcriptResult.message);
       return;
     }
     showError(
-      "No transcript found",
+      "没有可访问的原生字幕",
       transcriptResult.message || transcriptResult.error,
     );
     return;
@@ -632,6 +675,7 @@ async function startDigest(videoId, videoUrl) {
   currentTranscriptText = transcriptResult.transcriptText;
   currentTranscriptTimestamped = transcriptResult.transcriptTextTimestamped;
   currentTranscriptLanguage = transcriptResult.language || null;
+  currentTranscriptSource = transcriptResult.source || "native";
 
   // Render transcript immediately (no LLM needed)
   renderTranscript();
@@ -677,7 +721,7 @@ function renderAnalysisResults(analysis) {
     `;
     li.addEventListener("click", () => {
       debugLog(
-        "[YouTube Digest Panel] Chapter clicked:",
+        "[Bilibili Digest Panel] Chapter clicked:",
         chapter.timestamp,
         chapter.timestampSeconds,
       );
@@ -701,14 +745,14 @@ function renderAnalysisResults(analysis) {
       <div class="quote-meta">
         <span class="quote-timestamp">${escapeHtml(quote.timestamp)}</span>
         <div class="quote-actions">
-          <button class="quote-save-note-btn" title="Save this quote as a note">📝 Note</button>
-          <button class="quote-copy-btn" title="Copy this quote">⧉ Copy</button>
+          <button class="quote-save-note-btn" title="将此引用保存为笔记">📝 保存笔记</button>
+          <button class="quote-copy-btn" title="复制此引用">⧉ 复制</button>
         </div>
       </div>
     `;
     div.addEventListener("click", () => {
       debugLog(
-        "[YouTube Digest Panel] Quote clicked:",
+        "[Bilibili Digest Panel] Quote clicked:",
         quote.timestamp,
         quote.timestampSeconds,
       );
@@ -720,9 +764,9 @@ function renderAnalysisResults(analysis) {
       e.stopPropagation();
       try {
         await navigator.clipboard.writeText(quote.quote);
-        quoteCopyBtn.textContent = "✓ Copied";
+        quoteCopyBtn.textContent = "✓ 已复制";
         setTimeout(() => {
-          quoteCopyBtn.textContent = "⧉ Copy";
+          quoteCopyBtn.textContent = "⧉ 复制";
         }, 1500);
       } catch (err) {
         console.error("Copy failed:", err);
@@ -746,20 +790,22 @@ async function saveQuoteAsNote(quote, btn) {
   if (!currentVideoId) return;
 
   const originalText = btn.textContent;
-  btn.textContent = "Saving...";
+  btn.textContent = "正在保存…";
   btn.disabled = true;
 
   try {
     const result = await chrome.runtime.sendMessage({
       action: "saveNote",
       videoId: currentVideoId,
+      video: currentVideoContext,
       timestamp: quote.timestampSeconds,
       videoTitle: currentVideoTitle,
       channelName: currentChannelName,
+      tabId: bilibiliTabId,
     });
 
     if (result.success) {
-      btn.textContent = "✓ Saved";
+      btn.textContent = "✓ 已保存";
       setTimeout(() => {
         btn.textContent = originalText;
         btn.disabled = false;
@@ -767,16 +813,16 @@ async function saveQuoteAsNote(quote, btn) {
       // Refresh notes list if on Notes tab
       loadNotes(currentVideoId);
     } else {
-      console.error("[YouTube Digest] Save quote as note failed:", result.error);
-      btn.textContent = "Error";
+      console.error("[Bilibili Digest] Save quote as note failed:", result.error);
+      btn.textContent = "保存失败";
       setTimeout(() => {
         btn.textContent = originalText;
         btn.disabled = false;
       }, 1500);
     }
   } catch (error) {
-    console.error("[YouTube Digest] Save quote as note error:", error);
-    btn.textContent = "Error";
+    console.error("[Bilibili Digest] Save quote as note error:", error);
+    btn.textContent = "保存失败";
     setTimeout(() => {
       btn.textContent = originalText;
       btn.disabled = false;
@@ -830,16 +876,18 @@ function renderTranscript() {
   const transcriptList = document.getElementById("transcriptList");
   transcriptList.innerHTML = "";
 
-  // Show a small badge indicating the transcript came from the video's
-  // existing subtitles. (We no longer AI-transcribe audio, so subtitles
-  // are the only source.)
   const existingBadge = document.getElementById("transcriptSourceBadge");
   if (existingBadge) existingBadge.remove();
 
   const badge = document.createElement("div");
   badge.id = "transcriptSourceBadge";
   badge.className = "transcript-source-badge";
-  badge.innerHTML = `<span class="source-dot source-dot--subs"></span> From video subtitles · ${escapeHtml(getOriginalTranscriptLabel())}`;
+  const sourceLabel = currentTranscriptSource === "local-whisper"
+    ? "本地 Whisper 转写"
+    : currentTranscriptSource === "bilibili-ai"
+      ? "B 站 AI 自动字幕"
+      : "原生字幕";
+  badge.innerHTML = `<span class="source-dot source-dot--subs"></span> ${sourceLabel} · ${escapeHtml(getOriginalTranscriptLabel())}`;
   transcriptList.parentElement.insertBefore(badge, transcriptList);
 
   // Group entries using smart sentence-boundary + time-guardrail logic
@@ -869,33 +917,94 @@ function renderTranscript() {
   startPlaybackTracking();
 }
 
-function copyTranscript() {
-  copyToClipboardWithFeedback(currentTranscriptText || "", "copyTranscriptBtn");
+function formatTranscriptTimestamp(seconds) {
+  const totalSeconds = Math.max(0, Math.floor(Number(seconds) || 0));
+  return `${Math.floor(totalSeconds / 60)}:${String(totalSeconds % 60).padStart(2, "0")}`;
 }
 
-function exportTranscript() {
-  const transcriptContent = currentTranscriptText || "";
-  const videoUrl = `https://youtube.com/watch?v=${currentVideoId}`;
+function buildTimestampedTranscriptText(segments, getText = (segment) => segment.text) {
+  return (segments || [])
+    .map((segment) => {
+      const text = String(getText(segment) || "").trim();
+      return text ? `[${formatTranscriptTimestamp(segment.start)}] ${text}` : "";
+    })
+    .filter(Boolean)
+    .join("\n");
+}
+
+async function getTimestampedTranscriptForCurrentMode() {
+  const mode = currentTranscriptMode;
+  const segments = getActiveTranscriptSegments();
+  if (!segments.length) return "";
+  await ensureTranscriptModeTranslations(segments, mode);
+  return buildTimestampedTranscriptText(
+    segments,
+    (segment) => getTranscriptSegmentText(segment, mode),
+  );
+}
+
+async function copyTranscript() {
+  const button = document.getElementById("copyTranscriptBtn");
+  if (!button) return;
+  const originalText = button.textContent;
+  button.disabled = true;
+  button.textContent = currentTranscriptMode === "original" ? "正在复制…" : "正在翻译…";
+
+  try {
+    const transcriptContent = await getTimestampedTranscriptForCurrentMode();
+    const copied = await copyToClipboard(transcriptContent);
+    button.textContent = copied ? "✓ 已复制" : "复制失败";
+  } catch (error) {
+    console.error("Transcript copy failed:", error);
+    button.textContent = "复制失败";
+  } finally {
+    setTimeout(() => {
+      button.textContent = originalText;
+      button.disabled = false;
+    }, 2000);
+  }
+}
+
+async function exportTranscript() {
+  const button = document.getElementById("exportTranscriptBtn");
+  if (!button) return;
+  const originalText = button.textContent;
+  button.disabled = true;
+  button.textContent = currentTranscriptMode === "original" ? "正在导出…" : "正在翻译…";
+
+  try {
+    const transcriptContent = await getTimestampedTranscriptForCurrentMode();
+  const videoUrl = currentVideoUrl || currentVideoContext?.canonicalUrl || "";
 
   let exportText = "";
-  exportText += `TRANSCRIPT\n`;
+  exportText += `字幕\n`;
   exportText += `${"=".repeat(60)}\n\n`;
-  exportText += `Title: ${currentVideoTitle || "Unknown"}\n`;
-  exportText += `Channel: ${currentChannelName || "Unknown"}\n`;
-  exportText += `URL: ${videoUrl}\n`;
+  exportText += `标题：${currentVideoTitle || "未知"}\n`;
+  exportText += `作者：${currentChannelName || "未知"}\n`;
+  exportText += `链接：${videoUrl}\n`;
   exportText += `\n${"—".repeat(60)}\n\n`;
 
   if (currentVideoDescription) {
-    exportText += `DESCRIPTION:\n${currentVideoDescription}\n`;
+    exportText += `简介：\n${currentVideoDescription}\n`;
     exportText += `\n${"—".repeat(60)}\n\n`;
   }
 
-  exportText += `TRANSCRIPT:\n\n${transcriptContent}\n`;
+  exportText += `字幕：\n\n${transcriptContent}\n`;
   exportText += `\n${"—".repeat(60)}\n`;
-  exportText += `Exported by YouTube Digest\n`;
+  exportText += `由 Bilibili Digest 导出\n`;
 
   const filename = `${sanitizeFilename(currentVideoTitle)}-transcript.txt`;
   downloadTextFile(exportText, filename);
+    button.textContent = "✓ 已导出";
+  } catch (error) {
+    console.error("Transcript export failed:", error);
+    button.textContent = "导出失败";
+  } finally {
+    setTimeout(() => {
+      button.textContent = originalText;
+      button.disabled = false;
+    }, 2000);
+  }
 }
 
 // ============================================================
@@ -933,22 +1042,89 @@ function updateLoading(title, subtitle) {
 
 function showError(title, message) {
   errorAction = null;
+  setLocalTranscriptionActive(null);
+  document.getElementById("localTranscriptionOffer").style.display = "none";
   showState("error");
   document.getElementById("errorTitle").textContent = title;
   document.getElementById("errorMessage").textContent = message;
-  document.getElementById("errorBtn").textContent = "Try Again";
+  document.getElementById("errorBtn").textContent = "重试";
+}
+
+function showLocalTranscriptionOffer(message) {
+  errorAction = null;
+  showState("error");
+  document.getElementById("errorTitle").textContent = "没有可访问的原生字幕";
+  document.getElementById("errorMessage").textContent = message;
+  document.getElementById("errorBtn").textContent = "重新检查字幕";
+  document.getElementById("localTranscriptionOffer").style.display = "block";
+}
+
+async function startLocalTranscriptionAfterConsent() {
+  if (!currentVideoContext || !bilibiliTabId) return;
+  const consent = window.confirm(
+    "确认从 0:00 以 1 倍速播放当前分 P，并只在本机使用 Whisper 转写吗？音频不会上传。",
+  );
+  if (!consent) return;
+
+  const status = await chrome.runtime.sendMessage({ action: "checkLocalTranscriber" });
+  if (status.status !== "ready") {
+    showError(
+      "本地转写服务未运行",
+      "请先运行 start-local-transcriber.cmd，然后再次点击本地转写。",
+    );
+    return;
+  }
+  showState("loading");
+  updateLoading("正在准备本地转写", "将从 0:00 以 1 倍速处理当前分 P。");
+  const result = await chrome.runtime.sendMessage({
+    action: "startLocalTranscription",
+    video: currentVideoContext,
+    tabId: bilibiliTabId,
+  });
+  if (!result?.success) {
+    showLocalTranscriptionOffer(result?.message || "无法启动本地转写。");
+    return;
+  }
+  setLocalTranscriptionActive(result.jobId);
+}
+
+function setLocalTranscriptionActive(jobId) {
+  activeLocalTranscriptionJobId = jobId || null;
+  const cancelButton = document.getElementById("cancelLocalTranscriptionBtn");
+  if (cancelButton) {
+    cancelButton.style.display = activeLocalTranscriptionJobId ? "inline-flex" : "none";
+  }
+}
+
+async function cancelActiveLocalTranscription() {
+  const jobId = activeLocalTranscriptionJobId;
+  if (!jobId) return;
+  const cancelButton = document.getElementById("cancelLocalTranscriptionBtn");
+  if (cancelButton) cancelButton.disabled = true;
+  const result = await chrome.runtime
+    .sendMessage({
+      action: "cancelLocalTranscription",
+      jobId,
+      reason: "cancelled-by-user",
+    })
+    .catch(() => ({ success: false }));
+  if (cancelButton) cancelButton.disabled = false;
+  setLocalTranscriptionActive(null);
+  showLocalTranscriptionOffer(
+    result?.success
+      ? "已取消本地转写，已删除本次临时音频。"
+      : "取消请求未完成；请检查本地服务后重试。",
+  );
 }
 
 function showConfigError(configStatus) {
-  const missingKeys = [];
-  if (!configStatus.hasSupadataKey) missingKeys.push("Supadata");
-  if (!configStatus.hasAiKey) missingKeys.push("AI provider");
+  if (configStatus.hasAiKey) return;
 
   showState("error");
-  document.getElementById("errorTitle").textContent = "API Keys Missing";
+  document.getElementById("errorTitle").textContent = "缺少 DeepSeek API 密钥";
   document.getElementById("errorMessage").textContent =
-    `Add your ${missingKeys.join(" and ")} API key${missingKeys.length === 1 ? "" : "s"} in YouTube Digest Settings.`;
-  document.getElementById("errorBtn").textContent = "Open Settings";
+    "请在 Bilibili Digest 设置中填写 DeepSeek API 密钥，以使用 AI 功能。";
+  document.getElementById("errorBtn").textContent = "打开设置";
   errorAction = () => chrome.runtime.sendMessage({ action: "openOptions" });
 }
 
@@ -973,7 +1149,11 @@ function switchTab(tabName) {
   }
 
   // Lazy-load LLM analysis when user switches to Overview tab
-  if (tabName === "overview" && !currentAnalysis && !isAnalysisLoading) {
+  if (
+    tabName === "overview" &&
+    (!currentAnalysis || currentAnalysisLanguage !== getAnalysisOutputLanguage()) &&
+    !isAnalysisLoading
+  ) {
     triggerAnalysis();
   }
 }
@@ -983,9 +1163,15 @@ function switchTab(tabName) {
  * This saves tokens by not running analysis until needed.
  */
 async function triggerAnalysis() {
-  if (!currentTranscriptTimestamped || isAnalysisLoading || currentAnalysis)
+  const outputLanguage = getAnalysisOutputLanguage();
+  if (
+    !currentTranscriptTimestamped ||
+    isAnalysisLoading ||
+    (currentAnalysis && currentAnalysisLanguage === outputLanguage)
+  )
     return;
 
+  const generation = ++analysisGeneration;
   isAnalysisLoading = true;
 
   // Show loading indicators in the Overview tab
@@ -994,10 +1180,10 @@ async function triggerAnalysis() {
 
   if (chapterList)
     chapterList.innerHTML =
-      '<li class="chapter-item" style="color: var(--text-muted); border: none;">Loading chapters...</li>';
+      '<li class="chapter-item" style="color: var(--text-muted); border: none;">正在生成章节…</li>';
   if (quotesList)
     quotesList.innerHTML =
-      '<div class="quote-item" style="color: var(--text-muted); border-left-color: var(--border);">Loading quotes...</div>';
+      '<div class="quote-item" style="color: var(--text-muted); border-left-color: var(--border);">正在提取重点引用…</div>';
 
   try {
     const analysisResult = await chrome.runtime.sendMessage({
@@ -1007,28 +1193,33 @@ async function triggerAnalysis() {
       channelName: currentChannelName,
       videoDescription: currentVideoDescription,
       videoDuration: currentVideoDuration,
+      outputLanguage,
     });
+
+    if (generation !== analysisGeneration) return;
 
     if (!analysisResult.success) {
       if (chapterList)
-        chapterList.innerHTML = `<li class="chapter-item" style="color: var(--accent); border: none;">Analysis failed: ${escapeHtml(analysisResult.error || "Unknown error")}</li>`;
-      isAnalysisLoading = false;
+        chapterList.innerHTML = `<li class="chapter-item" style="color: var(--accent); border: none;">概览生成失败：${escapeHtml(analysisResult.error || "未知错误")}</li>`;
+      if (generation === analysisGeneration) isAnalysisLoading = false;
       return;
     }
 
     currentAnalysis = analysisResult.analysis;
+    currentAnalysisLanguage = outputLanguage;
     renderAnalysisResults(currentAnalysis);
     highlightMomentsOnPage(currentAnalysis.keyMoments);
 
     // Save to cache now that we have analysis
     await saveToCache(currentVideoId);
   } catch (error) {
-    console.error("[YouTube Digest Panel] Analysis error:", error);
+    if (generation !== analysisGeneration) return;
+    console.error("[Bilibili Digest Panel] Analysis error:", error);
     if (chapterList)
-      chapterList.innerHTML = `<li class="chapter-item" style="color: var(--accent); border: none;">Error: ${escapeHtml(error.message)}</li>`;
+      chapterList.innerHTML = `<li class="chapter-item" style="color: var(--accent); border: none;">发生错误：${escapeHtml(error.message)}</li>`;
   }
 
-  isAnalysisLoading = false;
+  if (generation === analysisGeneration) isAnalysisLoading = false;
 }
 
 // ============================================================
@@ -1036,9 +1227,9 @@ async function triggerAnalysis() {
 // ============================================================
 
 async function seekTo(seconds) {
-  debugLog("[YouTube Digest Panel] seekTo called with:", seconds);
+  debugLog("[Bilibili Digest Panel] seekTo called with:", seconds);
   if (seconds === undefined || seconds === null) {
-    debugLog("[YouTube Digest Panel] seekTo aborted - no seconds value");
+    debugLog("[Bilibili Digest Panel] seekTo aborted - no seconds value");
     return;
   }
 
@@ -1048,15 +1239,15 @@ async function seekTo(seconds) {
   };
 
   try {
-    // Try direct messaging to the stored YouTube tab first (fastest/reliable)
-    if (youtubeTabId) {
+    // Try direct messaging to the stored Bilibili tab first (fastest/reliable)
+    if (bilibiliTabId) {
       try {
-        await chrome.tabs.sendMessage(youtubeTabId, payload);
-        debugLog("[YouTube Digest Panel] seekTo direct success");
+        await chrome.tabs.sendMessage(bilibiliTabId, payload);
+        debugLog("[Bilibili Digest Panel] seekTo direct success");
         return;
       } catch (directErr) {
         debugLog(
-          "[YouTube Digest Panel] Direct seekTo failed, falling back to relay:",
+          "[Bilibili Digest Panel] Direct seekTo failed, falling back to relay:",
           directErr.message,
         );
       }
@@ -1065,11 +1256,12 @@ async function seekTo(seconds) {
     // Fallback: route through background script
     const result = await chrome.runtime.sendMessage({
       action: "relayToContent",
+      tabId: bilibiliTabId,
       payload,
     });
-    debugLog("[YouTube Digest Panel] seekTo relay result:", result);
+    debugLog("[Bilibili Digest Panel] seekTo relay result:", result);
   } catch (error) {
-    console.error("[YouTube Digest Panel] seekTo error:", error);
+    console.error("[Bilibili Digest Panel] seekTo error:", error);
   }
 }
 
@@ -1096,6 +1288,7 @@ async function highlightMomentsOnPage(moments) {
     // Route through background script for reliable message passing
     await chrome.runtime.sendMessage({
       action: "relayToContent",
+      tabId: bilibiliTabId,
       payload: {
         action: "highlightMoments",
         moments: moments,
@@ -1146,7 +1339,7 @@ async function copyToClipboardWithFeedback(text, buttonId) {
 
   const success = await copyToClipboard(text);
   if (success) {
-    btn.textContent = "✓ Copied";
+    btn.textContent = "✓ 已复制";
     setTimeout(() => {
       btn.textContent = original;
     }, 2000);
@@ -1191,7 +1384,7 @@ function setupExplainFeature() {
   const tooltip = document.createElement("div");
   tooltip.id = "explainTooltip";
   tooltip.className = "explain-tooltip";
-  tooltip.innerHTML = `<button class="explain-btn">💡 Explain</button>`;
+  tooltip.innerHTML = `<button class="explain-btn">💡 解释</button>`;
   tooltip.style.display = "none";
   document.body.appendChild(tooltip);
 
@@ -1265,14 +1458,14 @@ async function showExplanation(selectedText) {
   modal.innerHTML = `
     <div class="explain-modal">
       <div class="explain-modal-header">
-        <div class="explain-modal-title">Explain</div>
+        <div class="explain-modal-title">解释</div>
         <button class="explain-modal-close" id="closeExplain">✕</button>
       </div>
       <div class="explain-selected-text">"${escapeHtml(selectedText.substring(0, 200))}${selectedText.length > 200 ? "..." : ""}"</div>
       <div class="explain-modal-content" id="explanationContent">
         <div class="explain-loading">
           <div class="loading-bar"></div>
-          <span>Analyzing...</span>
+          <span>正在分析…</span>
         </div>
       </div>
     </div>
@@ -1304,11 +1497,11 @@ async function showExplanation(selectedText) {
     if (result.success) {
       contentDiv.innerHTML = `<div class="explain-text">${escapeHtml(result.explanation).replace(/\n\n/g, "</p><p>").replace(/\n/g, "<br>")}</div>`;
     } else {
-      contentDiv.innerHTML = `<div class="explain-error">Failed to get explanation: ${escapeHtml(result.error)}</div>`;
+      contentDiv.innerHTML = `<div class="explain-error">无法获取解释：${escapeHtml(result.error)}</div>`;
     }
   } catch (error) {
     const contentDiv = document.getElementById("explanationContent");
-    contentDiv.innerHTML = `<div class="explain-error">Error: ${escapeHtml(error.message)}</div>`;
+    contentDiv.innerHTML = `<div class="explain-error">发生错误：${escapeHtml(error.message)}</div>`;
   }
 }
 
@@ -1335,7 +1528,7 @@ function getTranscriptContext(selectedText) {
 /**
  * Saves the current digest results to persistent local storage.
  * Results survive browser restarts — reopening the same video loads from cache
- * without consuming API tokens or Supadata calls.
+ * without consuming AI tokens or a network transcript request.
  * Cache expires after 30 days. Oldest entries evicted when > 20 videos cached.
  */
 async function saveToCache(videoId) {
@@ -1351,11 +1544,14 @@ async function saveToCache(videoId) {
     }
 
     const cacheData = {
+      schemaVersion: BilibiliDigestCachePolicy.SCHEMA_VERSION,
       analysis: currentAnalysis, // May be null if not yet analyzed
+      analysisLanguage: currentAnalysisLanguage,
       transcript: currentTranscript,
       transcriptText: currentTranscriptText,
       transcriptTimestamped: currentTranscriptTimestamped,
       transcriptLanguage: currentTranscriptLanguage,
+      transcriptSource: currentTranscriptSource,
       videoTitle: currentVideoTitle,
       channelName: currentChannelName,
       paragraphCache: paragraphCacheForVideo,
@@ -1411,7 +1607,7 @@ async function evictOldCacheEntries(maxEntries) {
       .map((e) => e.key);
     if (toRemove.length > 0) {
       await chrome.storage.local.remove(toRemove);
-      debugLog(`[YouTube Digest] Evicted ${toRemove.length} old cache entries`);
+      debugLog(`[Bilibili Digest] Evicted ${toRemove.length} old cache entries`);
     }
   } catch (error) {
     console.error("Cache eviction error:", error);
@@ -1431,9 +1627,7 @@ async function loadFromCache(videoId) {
 
     if (!cached) return null;
 
-    // Cache expires after 30 days
-    const THIRTY_DAYS = 30 * 24 * 60 * 60 * 1000;
-    if (Date.now() - cached.timestamp > THIRTY_DAYS) {
+    if (!BilibiliDigestCachePolicy.isUsable(cached)) {
       await chrome.storage.local.remove(`digest_${videoId}`);
       return null;
     }
@@ -1473,7 +1667,7 @@ async function loadNotes(videoId) {
       renderNotes(result.notes, videoId);
     }
   } catch (error) {
-    console.error("[YouTube Digest Panel] Load notes error:", error);
+    console.error("[Bilibili Digest Panel] Load notes error:", error);
   }
 }
 
@@ -1491,8 +1685,8 @@ function renderNotes(notes, filteredVideoId) {
   if (!notes || notes.length === 0) {
     notesIntro.style.display = "block";
     notesIntro.textContent = filteredVideoId
-      ? "No notes for this video yet. Hover over the video and click 📝 Note to save."
-      : "No notes saved yet. Hover over a video and click 📝 Note to save.";
+      ? "当前视频还没有笔记。悬停在播放器上并点击右上角 📝 笔记即可保存。"
+      : "暂未保存笔记。悬停在播放器上并点击右上角 📝 笔记即可保存。";
     return;
   }
 
@@ -1505,13 +1699,13 @@ function renderNotes(notes, filteredVideoId) {
       <div class="note-header">
         <span class="note-timestamp" data-url="${escapeHtml(note.timestampedUrl)}" data-seconds="${Number(note.timestampSeconds) || 0}">${escapeHtml(note.timestamp)}</span>
         ${!filteredVideoId ? `<span class="note-video-title">${escapeHtml(note.videoTitle)}</span>` : ""}
-        <button class="note-delete" data-id="${escapeHtml(note.id)}" title="Delete note">✕</button>
+        <button class="note-delete" data-id="${escapeHtml(note.id)}" title="删除笔记">✕</button>
       </div>
       <div class="note-text">"${escapeHtml(note.text)}"</div>
       <div class="note-actions">
-        <button class="note-action-btn note-copy-text">⧉ Copy text</button>
-        <button class="note-action-btn note-copy-link" data-url="${escapeHtml(note.timestampedUrl)}">🔗 Copy timestamp</button>
-        <button class="note-action-btn note-play" data-seconds="${Number(note.timestampSeconds) || 0}">▶ Play</button>
+        <button class="note-action-btn note-copy-text">⧉ 复制正文</button>
+        <button class="note-action-btn note-copy-link" data-url="${escapeHtml(note.timestampedUrl)}">🔗 复制时间链接</button>
+        <button class="note-action-btn note-play" data-seconds="${Number(note.timestampSeconds) || 0}">▶ 播放</button>
       </div>
     `;
 
@@ -1536,25 +1730,25 @@ function renderNotes(notes, filteredVideoId) {
         try {
           await navigator.clipboard.writeText(note.text);
           const btn = noteEl.querySelector(".note-copy-text");
-          btn.textContent = "✓ Copied!";
+          btn.textContent = "✓ 已复制";
           setTimeout(() => {
-            btn.textContent = "⧉ Copy text";
+            btn.textContent = "⧉ 复制正文";
           }, 2000);
         } catch (err) {
           console.error("Copy failed:", err);
         }
       });
 
-    // Copy timestamp button — copies the timestamped YouTube link
+    // Copy timestamp button — copies the timestamped Bilibili link
     noteEl
       .querySelector(".note-copy-link")
       .addEventListener("click", async () => {
         try {
           await navigator.clipboard.writeText(note.timestampedUrl);
           const btn = noteEl.querySelector(".note-copy-link");
-          btn.textContent = "✓ Copied!";
+          btn.textContent = "✓ 已复制";
           setTimeout(() => {
-            btn.textContent = "🔗 Copy timestamp";
+            btn.textContent = "🔗 复制时间链接";
           }, 2000);
         } catch (err) {
           console.error("Copy failed:", err);
@@ -1580,7 +1774,7 @@ async function deleteNote(noteId) {
       noteId: noteId,
     });
   } catch (error) {
-    console.error("[YouTube Digest Panel] Delete note error:", error);
+    console.error("[Bilibili Digest Panel] Delete note error:", error);
   }
 }
 
@@ -1637,12 +1831,13 @@ function stopPlaybackTracking() {
 
 /**
  * One tick of the playback tracker. Gets current video time from the
- * YouTube tab and highlights + scrolls to the matching transcript entry.
+ * Bilibili tab and highlights + scrolls to the matching transcript entry.
  */
 async function playbackTrackingTick() {
   try {
     const result = await chrome.runtime.sendMessage({
       action: "relayToContent",
+      tabId: bilibiliTabId,
       payload: { action: "getCurrentTime" },
     });
 
@@ -1651,7 +1846,7 @@ async function playbackTrackingTick() {
     const currentTime = result.response.currentTime || 0;
     highlightActiveEntry(currentTime);
   } catch (error) {
-    // Silently ignore — YouTube tab might be closed or navigated away
+    // Silently ignore — Bilibili tab might be closed or navigated away
   }
 }
 
@@ -1734,22 +1929,65 @@ function onContentAreaScroll() {
 }
 
 // ============================================================
-// TRANSCRIPT MODE UI — Original / Chinese / aligned bilingual
+// TRANSCRIPT MODE UI — Original / Chinese / English
 // ============================================================
+
+function getAnalysisOutputLanguage(mode = currentTranscriptMode) {
+  if (mode === "zh") return "Simplified Chinese";
+  if (mode === "en") return "English";
+  return "the transcript's original language";
+}
+
+function getTranscriptTargetLanguage(mode) {
+  return mode === "zh" || mode === "en" ? mode : null;
+}
+
+function transcriptLanguageMatchesTarget(targetLanguage) {
+  const language = String(currentTranscriptLanguage || "").toLowerCase();
+  if (targetLanguage === "zh") {
+    return /(^|[-_])zh(?:[-_]|$)|cmn|chinese/.test(language);
+  }
+  if (targetLanguage === "en") {
+    return /(^|[-_])en(?:[-_]|$)|english/.test(language);
+  }
+  return false;
+}
 
 function getOriginalTranscriptLabel() {
   const language = String(currentTranscriptLanguage || "").trim();
   return /^[A-Za-z0-9-]{1,20}$/.test(language)
-    ? `Original (${language})`
-    : "Original";
+    ? `原文（${language}）`
+    : "原文";
 }
 
 function getActiveTranscriptSegments() {
   return groupTranscriptEntries(currentTranscript || []);
 }
 
-function transcriptTranslationCacheKey(segment) {
-  return `${currentVideoId}:zh:semantic:${segment.id}`;
+function transcriptTranslationCacheKey(segment, targetLanguage = currentTranscriptMode) {
+  return `${currentVideoId}:${targetLanguage}:semantic:${segment.id}`;
+}
+
+function getTranscriptSegmentText(segment, mode = currentTranscriptMode) {
+  const targetLanguage = getTranscriptTargetLanguage(mode);
+  if (!targetLanguage || transcriptLanguageMatchesTarget(targetLanguage)) {
+    return segment.text;
+  }
+  return transcriptParagraphCache.get(
+    transcriptTranslationCacheKey(segment, targetLanguage),
+  );
+}
+
+function invalidateAnalysisForTranscriptMode() {
+  const outputLanguage = getAnalysisOutputLanguage();
+  if (currentAnalysisLanguage === outputLanguage) return;
+  currentAnalysis = null;
+  currentAnalysisLanguage = null;
+  analysisGeneration += 1;
+  isAnalysisLoading = false;
+  if (document.querySelector(".tab.active")?.dataset.tab === "overview") {
+    triggerAnalysis();
+  }
 }
 
 function setTranscriptModeButtons(mode) {
@@ -1761,7 +1999,7 @@ function setTranscriptModeButtons(mode) {
 }
 
 async function handleTranscriptModeChange(mode) {
-  if (!["original", "zh", "bilingual"].includes(mode)) return;
+  if (!["original", "zh", "en"].includes(mode)) return;
   if (mode === currentTranscriptMode) return;
 
   currentTranscriptMode = mode;
@@ -1771,6 +2009,7 @@ async function handleTranscriptModeChange(mode) {
   if (transcriptScrollObserver) transcriptScrollObserver.disconnect();
   transcriptScrollObserver = null;
   setTranscriptModeButtons(mode);
+  invalidateAnalysisForTranscriptMode();
 
   if (mode === "original") {
     renderTranscript();
@@ -1786,13 +2025,9 @@ function renderTranscriptSegmentContent(segment, mode, translated, error) {
   if (translated) {
     translationHtml = renderSubtitleInlineMarkup(translated);
   } else if (error) {
-    translationHtml = `${escapeHtml(error)}<button class="translation-retry-btn" type="button">Retry</button>`;
+    translationHtml = `${escapeHtml(error)}<button class="translation-retry-btn" type="button">重试</button>`;
   } else {
-    translationHtml = "Waiting for translation…";
-  }
-
-  if (mode === "bilingual") {
-    return `<span class="transcript-copy"><span class="transcript-original">${original}</span><span class="transcript-translation ${translated ? "" : error ? "translation-error" : "translation-pending"}">${translationHtml}</span></span>`;
+    translationHtml = "等待翻译…";
   }
 
   return `<span class="transcript-copy"><span class="transcript-translation ${translated ? "" : error ? "translation-error" : "translation-pending"}">${translationHtml}</span></span>`;
@@ -1809,19 +2044,23 @@ function renderTranscriptModeRows(segments, mode) {
   badge.id = "transcriptSourceBadge";
   badge.className = "transcript-source-badge";
   const originalLabel = getOriginalTranscriptLabel();
-  const modeLabel =
-    mode === "bilingual"
-      ? `${originalLabel} + 简体中文`
-      : `简体中文 · translated from ${originalLabel}`;
-  badge.innerHTML = `<span class="source-dot source-dot--subs"></span> From video subtitles · ${modeLabel}`;
+  const targetLanguage = getTranscriptTargetLanguage(mode);
+  const targetLabel = mode === "zh" ? "简体中文" : "英文";
+  const modeLabel = transcriptLanguageMatchesTarget(targetLanguage)
+    ? `${targetLabel} · ${originalLabel}`
+    : `${targetLabel} · 译自${originalLabel}`;
+  const sourceLabel = currentTranscriptSource === "local-whisper"
+    ? "本地 Whisper 转写"
+    : currentTranscriptSource === "bilibili-ai"
+      ? "B 站 AI 自动字幕"
+      : "原生字幕";
+  badge.innerHTML = `<span class="source-dot source-dot--subs"></span> ${sourceLabel} · ${modeLabel}`;
   transcriptList.parentElement.insertBefore(badge, transcriptList);
 
   const rows = [];
   segments.forEach((segment, index) => {
     const div = document.createElement("div");
-    const cached = transcriptParagraphCache.get(
-      transcriptTranslationCacheKey(segment),
-    );
+    const cached = getTranscriptSegmentText(segment, mode);
     div.className = `transcript-entry ${cached ? "translated" : "translating"}`;
     div.dataset.seconds = segment.start;
     div.dataset.segmentId = segment.id;
@@ -1865,7 +2104,7 @@ function alignTranslatedSegmentBatch(sourceSegments, responseSegments) {
   return sourceSegments.map((segment) => ({
     id: segment.id,
     text: translatedById.get(segment.id) || "",
-    error: translatedById.has(segment.id) ? "" : "Translation unavailable.",
+    error: translatedById.has(segment.id) ? "" : "翻译不可用。",
   }));
 }
 
@@ -1878,7 +2117,7 @@ function updateTranslatedRow(segment, index, alignedItem, generation) {
 
   if (alignedItem.text) {
     transcriptParagraphCache.set(
-      transcriptTranslationCacheKey(segment),
+      transcriptTranslationCacheKey(segment, currentTranscriptMode),
       alignedItem.text,
     );
   }
@@ -1930,7 +2169,7 @@ async function requestTranscriptTranslationBatch(
         segments: sourceBatch.map(({ id, text }) => ({ id, text })),
       },
       contentType: "transcriptBatch",
-      targetLanguage: "zh",
+      targetLanguage: mode,
       videoTitle: currentVideoTitle,
     });
 
@@ -1946,7 +2185,7 @@ async function requestTranscriptTranslationBatch(
     const aligned = alignTranslatedSegmentBatch(sourceBatch, responseSegments);
     aligned.forEach((item, batchIndex) => {
       if (!result?.success) {
-        item.error = result?.error || "Translation failed.";
+        item.error = result?.error || "翻译失败。";
       }
       updateTranslatedRow(
         sourceBatch[batchIndex],
@@ -1962,7 +2201,7 @@ async function requestTranscriptTranslationBatch(
       updateTranslatedRow(
         segment,
         indices[batchIndex],
-        { id: segment.id, text: "", error: error.message || "Translation failed." },
+        { id: segment.id, text: "", error: error.message || "翻译失败。" },
         generation,
       );
     });
@@ -1982,7 +2221,7 @@ function retryTranslationSegment(index, generation) {
     const translation = row.querySelector(".transcript-translation");
     if (translation) {
       translation.className = "transcript-translation translation-pending";
-      translation.textContent = "Retrying…";
+      translation.textContent = "正在重试…";
     }
   }
   activeTranslationQueue.enqueue(index, true);
@@ -2001,6 +2240,11 @@ async function translateTranscript() {
   const videoId = currentVideoId;
   const mode = currentTranscriptMode;
   if (transcriptScrollObserver) transcriptScrollObserver.disconnect();
+
+  if (transcriptLanguageMatchesTarget(mode)) {
+    renderTranscriptModeRows(segments, mode);
+    return;
+  }
 
   const rows = renderTranscriptModeRows(segments, mode);
   const queue = [];
@@ -2030,7 +2274,7 @@ async function translateTranscript() {
   const enqueue = (index, force = false) => {
     if (!Number.isInteger(index) || !segments[index]) return;
     const cached = transcriptParagraphCache.has(
-      transcriptTranslationCacheKey(segments[index]),
+      transcriptTranslationCacheKey(segments[index], mode),
     );
     if ((!force && cached) || queued.has(index)) return;
     queue.push(index);
@@ -2065,6 +2309,53 @@ async function translateTranscript() {
   });
 }
 
+async function ensureTranscriptModeTranslations(segments, mode) {
+  const targetLanguage = getTranscriptTargetLanguage(mode);
+  if (!targetLanguage || transcriptLanguageMatchesTarget(targetLanguage)) return;
+
+  const missing = segments.filter(
+    (segment) => !transcriptParagraphCache.has(
+      transcriptTranslationCacheKey(segment, targetLanguage),
+    ),
+  );
+  if (!missing.length) return;
+
+  setTranslatingSpinner(true);
+  try {
+    for (let index = 0; index < missing.length; index += 4) {
+      const sourceBatch = missing.slice(index, index + 4);
+      const result = await sendTranslationMessage({
+        action: "translateContent",
+        content: {
+          segments: sourceBatch.map(({ id, text }) => ({ id, text })),
+        },
+        contentType: "transcriptBatch",
+        targetLanguage,
+        videoTitle: currentVideoTitle,
+      });
+      if (!result?.success) {
+        throw new Error(result?.error || "翻译失败。");
+      }
+
+      const aligned = alignTranslatedSegmentBatch(
+        sourceBatch,
+        result.translatedContent?.segments,
+      );
+      const failed = aligned.find((segment) => !segment.text);
+      if (failed) throw new Error(failed.error || "翻译不可用。");
+      aligned.forEach((segment) => {
+        transcriptParagraphCache.set(
+          transcriptTranslationCacheKey({ id: segment.id }, targetLanguage),
+          segment.text,
+        );
+      });
+    }
+    await updateCache();
+  } finally {
+    setTranslatingSpinner(false);
+  }
+}
+
 function setTranslatingSpinner(show) {
   if (show) translationWorkCount += 1;
   else translationWorkCount = Math.max(0, translationWorkCount - 1);
@@ -2082,4 +2373,6 @@ globalThis.__YTD_TRANSCRIPT_TESTING__ = {
   alignTranslatedSegmentBatch,
   renderSubtitleInlineMarkup,
   renderTranscriptSegmentContent,
+  buildTimestampedTranscriptText,
+  getAnalysisOutputLanguage,
 };

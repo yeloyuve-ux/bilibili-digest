@@ -3,7 +3,7 @@
  *
  * This is the "brain" of the extension. It runs in the background and handles:
  * 1. Opening the side panel when the user clicks the extension icon
- * 2. Fetching YouTube transcripts via Supadata API
+ * 2. Reading Bilibili native subtitles or coordinating local transcription
  * 3. Calling DeepSeek to analyze the transcript
  * 4. Sending results back to the side panel
  *
@@ -13,27 +13,30 @@
 
 // Import safe defaults and validation helpers. Secret keys live in
 // chrome.storage.local and are never part of the extension source.
-importScripts("settings.js");
+importScripts("settings.js", "bilibili-adapter.js");
 
 const DEBUG = false;
 const AI_PROVIDER_IDLE_TIMEOUT_MS = 50_000;
 const AI_PROVIDER_HARD_TIMEOUT_MS = 120_000;
 const AI_PROVIDER_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const LOCAL_TRANSCRIBER_URL = "http://127.0.0.1:8765";
+const LOCAL_TRANSCRIBER_TOKEN_KEY = "bd_local_transcriber_token";
+const localTranscriptionJobs = new Map();
 const debugLog = (...args) => {
   if (DEBUG) console.log(...args);
 };
 
-// Prevent the YouTube content script from reading API keys or cached data.
+// Prevent the Bilibili content script from reading API keys or cached data.
 // Side panel, options, and service-worker contexts remain trusted.
 chrome.storage.local
   .setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" })
   .catch((error) =>
-    console.warn("[YouTube Digest] Could not restrict storage access:", error),
+    console.warn("[Bilibili Digest] Could not restrict storage access:", error),
   );
 
 async function getSettings() {
-  const stored = await chrome.storage.local.get(YTD_SETTINGS.STORAGE_KEY);
-  return YTD_SETTINGS.normalize(stored[YTD_SETTINGS.STORAGE_KEY]);
+  const stored = await chrome.storage.local.get(BD_SETTINGS.STORAGE_KEY);
+  return BD_SETTINGS.normalize(stored[BD_SETTINGS.STORAGE_KEY]);
 }
 
 const promptFileCache = new Map();
@@ -43,7 +46,7 @@ async function loadPromptSection(fileName, heading, variables = {}) {
   if (!markdown) {
     const response = await fetch(chrome.runtime.getURL(`prompts/${fileName}`));
     if (!response.ok) {
-      throw new Error(`Could not load prompt file: ${fileName}`);
+      throw new Error(`无法加载提示词文件：${fileName}`);
     }
     markdown = await response.text();
     promptFileCache.set(fileName, markdown);
@@ -52,7 +55,7 @@ async function loadPromptSection(fileName, heading, variables = {}) {
   const marker = `## ${heading}`;
   const markerIndex = markdown.indexOf(marker);
   if (markerIndex === -1) {
-    throw new Error(`Prompt section not found: ${fileName}#${heading}`);
+    throw new Error(`未找到提示词区段：${fileName}#${heading}`);
   }
   const sectionStart = markerIndex + marker.length;
   const nextSection = markdown.indexOf("\n## ", sectionStart);
@@ -60,9 +63,9 @@ async function loadPromptSection(fileName, heading, variables = {}) {
     sectionStart,
     nextSection === -1 ? markdown.length : nextSection,
   );
-  const fenceMatch = section.match(/```(?:[A-Za-z0-9_-]+)?\n([\s\S]*?)\n```/);
+  const fenceMatch = section.match(/```(?:[A-Za-z0-9_-]+)?\r?\n([\s\S]*?)\r?\n```/);
   if (!fenceMatch) {
-    throw new Error(`Prompt section not found: ${fileName}#${heading}`);
+    throw new Error(`未找到提示词区段：${fileName}#${heading}`);
   }
 
   let prompt = fenceMatch[1];
@@ -81,7 +84,7 @@ async function requestAiCompletion({
   const settings = await getSettings();
   if (!settings.aiApiKey) {
     const error = new Error(
-      "DeepSeek API key not configured. Open YouTube Digest Settings.",
+      "未配置 DeepSeek API 密钥，请打开 Bilibili Digest 设置。",
     );
     error.code = "NO_AI_KEY";
     throw error;
@@ -122,7 +125,7 @@ async function requestAiCompletion({
   resetIdleTimeout();
   try {
     const response = await fetch(
-      YTD_SETTINGS.chatCompletionsUrl(),
+      BD_SETTINGS.chatCompletionsUrl(),
       {
         method: "POST",
         headers: {
@@ -143,7 +146,7 @@ async function requestAiCompletion({
       const error = new Error(
         errorData.error?.message ||
           errorData.message ||
-          `DeepSeek error: ${response.status}`,
+          `DeepSeek 请求失败（状态码 ${response.status}）。`,
       );
       error.status = response.status;
       throw error;
@@ -151,7 +154,7 @@ async function requestAiCompletion({
 
     const text = data.choices?.[0]?.message?.content;
     if (typeof text !== "string" || !text.trim()) {
-      const error = new Error("DeepSeek returned an empty response.");
+      const error = new Error("DeepSeek 未返回有效内容。");
       error.code = "EMPTY_AI_RESPONSE";
       throw error;
     }
@@ -160,14 +163,14 @@ async function requestAiCompletion({
   } catch (error) {
     if (timeoutKind === "idle") {
       const timeoutError = new Error(
-        "DeepSeek request was inactive for 50 seconds. Please Retry.",
+        "DeepSeek 请求 50 秒无响应，请重试。",
       );
       timeoutError.code = "AI_IDLE_TIMEOUT";
       throw timeoutError;
     }
     if (timeoutKind === "hard") {
       const timeoutError = new Error(
-        "DeepSeek request exceeded the 120-second limit. Please Retry.",
+        "DeepSeek 请求超过 120 秒限制，请重试。",
       );
       timeoutError.code = "AI_HARD_TIMEOUT";
       throw timeoutError;
@@ -194,7 +197,7 @@ async function readBoundedAiResponse(response, onActivity) {
       responseBytes += byteLength;
       if (responseBytes > AI_PROVIDER_MAX_RESPONSE_BYTES) {
         await reader.cancel?.().catch(() => {});
-        const error = new Error("DeepSeek response exceeded the 2 MiB limit.");
+        const error = new Error("DeepSeek 响应超过 2 MiB 限制。");
         error.code = "AI_RESPONSE_TOO_LARGE";
         throw error;
       }
@@ -211,7 +214,7 @@ async function readBoundedAiResponse(response, onActivity) {
     onActivity();
     const byteLength = new TextEncoder().encode(responseText).byteLength;
     if (byteLength > AI_PROVIDER_MAX_RESPONSE_BYTES) {
-      const error = new Error("DeepSeek response exceeded the 2 MiB limit.");
+      const error = new Error("DeepSeek 响应超过 2 MiB 限制。");
       error.code = "AI_RESPONSE_TOO_LARGE";
       throw error;
     }
@@ -244,7 +247,7 @@ chrome.action.onClicked.addListener((tab) => {
 });
 
 /**
- * Allow the side panel to open on any page, but it's designed for YouTube.
+ * Allow the side panel to open on any page, but it is designed for Bilibili.
  */
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
 
@@ -253,11 +256,11 @@ chrome.runtime.onInstalled.addListener(({ reason }) => {
 });
 
 /**
- * Keep the side panel scoped to YouTube tabs only.
+ * Keep the side panel scoped to Bilibili video tabs only.
  *
  * Chrome side panels are "global" by default: once opened, the panel follows
- * you to every tab. To make YouTube Digest behave like a YouTube-only tool, we
- * enable the panel on YouTube tabs and disable it everywhere else. Disabling
+ * you to every tab. To make Bilibili Digest behave as a Bilibili-video tool, we
+ * enable the panel on Bilibili video tabs and disable it everywhere else. Disabling
  * on a tab makes Chrome hide/close the panel for that tab, so it never lingers
  * on a new tab or some other website.
  *
@@ -265,14 +268,168 @@ chrome.runtime.onInstalled.addListener(({ reason }) => {
  *   - onUpdated: the current tab navigates to a new URL
  *   - onActivated: you switch to (or open) a different tab
  * The original code only handled onUpdated, which is why the panel stayed
- * visible when switching to an already-loaded non-YouTube tab.
+ * visible when switching to an already-loaded non-Bilibili tab.
  */
 function updatePanelForTab(tabId, url) {
-  const isYouTube = (url || "").startsWith("https://www.youtube.com");
+  const isBilibili = BilibiliAdapter.parseVideoUrl(url || "") !== null;
   // setOptions can reject if the tab just closed — ignore that harmlessly.
   chrome.sidePanel
-    .setOptions({ tabId, path: "sidepanel.html", enabled: isYouTube })
+    .setOptions({ tabId, path: "sidepanel.html", enabled: isBilibili })
     .catch(() => {});
+}
+
+function isClosedTabError(error) {
+  return /No tab with id/i.test(String(error?.message || error));
+}
+
+function isUnavailableBilibiliTabError(error) {
+  return /Cannot access contents of the page|Extension manifest must request permission/i.test(
+    String(error?.message || error),
+  );
+}
+
+async function ensureBilibiliContentScript(tabId, { force = false } = {}) {
+  if (!Number.isInteger(tabId)) {
+    throw new Error("需要有效的 Bilibili 视频标签页。");
+  }
+
+  const tab = await chrome.tabs.get(tabId);
+  if (!BilibiliAdapter.parseVideoUrl(tab.url || "")) {
+    throw new Error("当前标签页不是 Bilibili 视频。");
+  }
+
+  if (!force) {
+    try {
+      const receiver = await chrome.tabs.sendMessage(tabId, {
+        action: "pingBilibiliDigest",
+      });
+      if (receiver?.success && receiver.receiver === "bilibili-digest") {
+        return { success: true };
+      }
+    } catch {
+      // A page that was already open when the extension reloaded has no valid
+      // receiver. Inject the current script below to replace its stale button.
+    }
+  }
+
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    files: ["bilibili-adapter.js", "content.js"],
+  });
+  return { success: true };
+}
+
+async function refreshExistingBilibiliContentScripts() {
+  try {
+    const tabs = await chrome.tabs.query({
+      url: ["https://bilibili.com/video/*", "https://www.bilibili.com/video/*"],
+    });
+    await Promise.all(
+      tabs
+        .filter((tab) => Number.isInteger(tab.id))
+        .map((tab) => ensureBilibiliContentScript(tab.id, { force: true }).catch(() => {})),
+    );
+  } catch {
+    // Browser startup and tab shutdown can race this best-effort refresh.
+  }
+}
+
+// A Chrome extension reload invalidates old content-script contexts but does
+// not reload Bilibili's single-page app. Refresh existing video tabs so their
+// toolbar button is owned by the current extension context.
+refreshExistingBilibiliContentScripts();
+
+async function getBilibiliVideoContext(url) {
+  try {
+    const parsed = BilibiliAdapter.parseVideoUrl(url);
+    if (!parsed) throw new Error("当前标签页不是 Bilibili 视频。");
+
+    const response = await fetch(
+      `https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(parsed.bvid)}`,
+    );
+    if (!response.ok) throw new Error("无法读取 Bilibili 视频信息。");
+
+    const payload = await response.json();
+    const data = payload?.data;
+    if (payload?.code !== 0 || !data) {
+      throw new Error(payload?.message || "无法读取 Bilibili 视频信息。");
+    }
+
+    const requestedPart = parsed.requestedPart || 1;
+    const pages = Array.isArray(data.pages) ? data.pages : [];
+    const page = pages.find((candidate) => Number(candidate?.page) === requestedPart);
+    if (!page?.cid) throw new Error("找不到指定的 Bilibili 分 P。");
+
+    return {
+      success: true,
+      video: BilibiliAdapter.normalizeVideoContext({
+        bvid: data.bvid || parsed.bvid,
+        cid: page.cid,
+        part: page.page || requestedPart,
+        title: data.title,
+        channelName: data.owner?.name,
+        description: data.desc,
+        duration: page.duration,
+        canonicalUrl: parsed.canonicalUrl,
+      }),
+    };
+  } catch (error) {
+    return { success: false, error: error.message || "无法读取当前 Bilibili 视频。" };
+  }
+}
+
+async function getBilibiliNativeSubtitleMetadata(context) {
+  const url = new URL("https://api.bilibili.com/x/player/wbi/v2");
+  url.searchParams.set("bvid", context.bvid);
+  url.searchParams.set("cid", String(context.cid));
+  let response;
+  try {
+    response = await fetch(url.toString(), {
+      credentials: "include",
+      headers: { Referer: "https://www.bilibili.com/" },
+    });
+  } catch {
+    const error = new Error("无法连接 B 站官方字幕接口。");
+    error.code = "BILIBILI_SUBTITLE_API_UNREACHABLE";
+    throw error;
+  }
+  const payload = await response.json().catch(() => null);
+  if (!response.ok || payload?.code !== 0) {
+    const error = new Error(payload?.message || "无法读取 B 站字幕详情。");
+    error.status = response.status;
+    throw error;
+  }
+  const page = payload.data || {};
+  if (page.bvid !== context.bvid || Number(page.cid) !== context.cid) {
+    const error = new Error("B 站字幕信息与当前分 P 不匹配。");
+    error.code = "VIDEO_CONTEXT_CHANGED";
+    throw error;
+  }
+  return {
+    pageLanguage: page.accept_language || "",
+    subtitleTracks: Array.isArray(page.subtitle?.subtitles) ? page.subtitle.subtitles : [],
+    needLoginSubtitle: page.need_login_subtitle === true,
+  };
+}
+
+async function getBilibiliSubtitleBody(subtitleUrl) {
+  const url = normalizeSubtitleUrl(subtitleUrl);
+  let response;
+  try {
+    response = await fetch(url, {
+      credentials: "include",
+      headers: {
+        Referer: "https://www.bilibili.com/",
+        Origin: "https://www.bilibili.com",
+      },
+    });
+  } catch {
+    const error = new Error("无法读取 B 站字幕文件。");
+    error.code = "BILIBILI_SUBTITLE_FILE_UNREACHABLE";
+    throw error;
+  }
+  if (!response.ok) return { status: response.status };
+  return response.json();
 }
 
 // A tab navigated to a new URL.
@@ -301,8 +458,22 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
  */
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // We need to return true to indicate we'll respond asynchronously
+  if (message.action === "ensureBilibiliContentScript") {
+    ensureBilibiliContentScript(message.tabId)
+      .then(sendResponse)
+      .catch((error) => sendResponse({ success: false, error: error.message }));
+    return true;
+  }
+
+  if (message.action === "getBilibiliVideoContext") {
+    getBilibiliVideoContext(message.url)
+      .then(sendResponse)
+      .catch((error) => sendResponse({ success: false, error: error.message }));
+    return true;
+  }
+
   if (message.action === "fetchTranscript") {
-    handleFetchTranscript(message.videoId)
+    handleFetchTranscript(message.video, message.tabId)
       .then(sendResponse)
       .catch((err) => sendResponse({ error: err.message }));
     return true; // Keep the message channel open for async response
@@ -316,6 +487,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       message.channelName,
       message.videoDescription,
       message.videoDuration,
+      message.outputLanguage,
     )
       .then(sendResponse)
       .catch((err) => sendResponse({ error: err.message }));
@@ -338,9 +510,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     // Save a note at the current timestamp
     handleSaveNote(
       message.videoId,
+      message.video,
       message.timestamp,
       message.videoTitle,
       message.channelName,
+      message.tabId || sender.tab?.id,
+      message.videoUrl,
     )
       .then(sendResponse)
       .catch((err) => sendResponse({ success: false, error: err.message }));
@@ -363,13 +538,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
-  if (message.action === "getVideoInfo") {
-    handleGetVideoInfo(message.tabId)
-      .then(sendResponse)
-      .catch((err) => sendResponse({ error: err.message }));
-    return true;
-  }
-
   // Translation: send content to DeepSeek.
   if (message.action === "translateContent") {
     handleTranslateContent(
@@ -387,12 +555,64 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     getSettings()
       .then((settings) =>
         sendResponse({
-          hasSupadataKey: !!settings.supadataApiKey,
           hasAiKey: !!settings.aiApiKey,
         }),
       )
       .catch((error) => sendResponse({ error: error.message }));
     return true;
+  }
+
+  if (message.action === "checkLocalTranscriber") {
+    checkLocalTranscriber()
+      .then(sendResponse)
+      .catch(() => sendResponse({ status: "not-running" }));
+    return true;
+  }
+
+  if (message.action === "startLocalTranscription") {
+    startLocalTranscription(message)
+      .then(sendResponse)
+      .catch((error) => sendResponse({ success: false, message: error.message }));
+    return true;
+  }
+
+  if (message.action === "cancelLocalTranscription") {
+    cancelLocalTranscription(message.jobId, message.reason || "cancelled")
+      .then(() => sendResponse({ success: true }))
+      .catch((error) => sendResponse({ success: false, error: error.message }));
+    return true;
+  }
+
+  if (message.action === "bilibiliPlaybackEnded") {
+    const job = [...localTranscriptionJobs.values()].find(
+      (candidate) => candidate.videoKey === message.videoKey,
+    );
+    if (job) chrome.runtime.sendMessage({ action: "completeCapture", jobId: job.jobId }).catch(() => {});
+    sendResponse({ success: true });
+    return false;
+  }
+
+  if (message.action === "offscreenTranscriptProgress") {
+    chrome.runtime.sendMessage({ ...message, action: "localTranscriptProgress" }).catch(() => {});
+    sendResponse({ success: true });
+    return false;
+  }
+
+  if (message.action === "offscreenTranscriptReady") {
+    const job = localTranscriptionJobs.get(message.jobId);
+    localTranscriptionJobs.delete(message.jobId);
+    if (job?.tabId) {
+      chrome.tabs
+        .sendMessage(job.tabId, { action: "restorePlaybackRate" })
+        .catch(() => {});
+    }
+    chrome.runtime.sendMessage({
+      action: "localTranscriptReady",
+      jobId: message.jobId,
+      transcript: buildTranscriptSuccess(message.transcript),
+    }).catch(() => {});
+    sendResponse({ success: true });
+    return false;
   }
 
   if (message.action === "openOptions") {
@@ -403,7 +623,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.action === "openSidePanel") {
     const tabId = sender.tab?.id;
-    debugLog("[YouTube Digest BG] openSidePanel requested from tab:", tabId);
+    const url = message.url || sender.tab?.url || "";
+    debugLog("[Bilibili Digest BG] openSidePanel requested from tab:", tabId);
 
     // Re-enable the panel (it may have been disabled by auto-close) and open it.
     // IMPORTANT: we call setOptions + open synchronously (no await between them)
@@ -421,12 +642,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           // Broadcast to side panel to start digest (in case it's already open)
           setTimeout(() => {
             chrome.runtime
-              .sendMessage({ action: "startDigestFromButton" })
+              .sendMessage({ action: "startDigestFromButton", tabId, url })
               .catch(() => {});
           }, 300);
         })
         .catch((err) => {
-          console.error("[YouTube Digest BG] openSidePanel error:", err);
+          console.error("[Bilibili Digest BG] openSidePanel error:", err);
         });
     } else {
       // Fallback: find the active tab
@@ -441,10 +662,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             });
             chrome.sidePanel.open({ tabId: tabs[0].id }).catch((err) => {
               console.error(
-                "[YouTube Digest BG] openSidePanel fallback error:",
+                "[Bilibili Digest BG] openSidePanel fallback error:",
                 err,
               );
             });
+            chrome.runtime
+              .sendMessage({
+                action: "startDigestFromButton",
+                tabId: tabs[0].id,
+                url: tabs[0].url || "",
+              })
+              .catch(() => {});
           }
         });
     }
@@ -455,78 +683,101 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   // Relay messages from side panel to content script
   if (message.action === "relayToContent") {
-    debugLog("[YouTube Digest BG] Relay request:", message.payload?.action);
+    debugLog("[Bilibili Digest BG] Relay request:", message.payload?.action);
     (async () => {
       try {
-        // Query specifically for YouTube tabs to avoid side panel context issues
-        // Try multiple query strategies to find the right tab
-        let tabs = await chrome.tabs.query({
-          active: true,
-          lastFocusedWindow: true,
-        });
-        debugLog(
-          "[YouTube Digest BG] Active tab in last focused window:",
-          tabs.length,
-          tabs[0]?.url,
-        );
-
-        // If no YouTube tab found, try broader query
-        if (!tabs[0] || !tabs[0].url?.includes("youtube.com")) {
+        // The panel records the source tab. Always prefer it: the currently
+        // focused tab can be chrome://extensions while transcript tracking runs.
+        let tabs;
+        if (Number.isInteger(message.tabId)) {
+          const sourceTab = await chrome.tabs.get(message.tabId);
+          if (!BilibiliAdapter.parseVideoUrl(sourceTab.url || "")) {
+            sendResponse({ success: false, error: "The original Bilibili tab is no longer a video." });
+            return;
+          }
+          tabs = [sourceTab];
+        } else {
+          // Legacy callers without a source tab use the active Bilibili page.
           tabs = await chrome.tabs.query({
-            url: "https://www.youtube.com/*",
             active: true,
+            lastFocusedWindow: true,
           });
-          debugLog("[YouTube Digest BG] Active YouTube tabs:", tabs.length);
-        }
+          debugLog(
+            "[Bilibili Digest BG] Active tab in last focused window:",
+            tabs.length,
+            tabs[0]?.url,
+          );
 
-        // Still nothing? Try any YouTube tab
-        if (!tabs[0]) {
-          tabs = await chrome.tabs.query({ url: "https://www.youtube.com/*" });
-          debugLog("[YouTube Digest BG] Any YouTube tabs:", tabs.length);
+          if (!tabs[0] || !BilibiliAdapter.parseVideoUrl(tabs[0].url || "")) {
+            tabs = await chrome.tabs.query({
+              url: ["https://bilibili.com/video/*", "https://www.bilibili.com/video/*"],
+              active: true,
+            });
+            debugLog("[Bilibili Digest BG] Active Bilibili tabs:", tabs.length);
+          }
+
+          if (!tabs[0]) {
+            tabs = await chrome.tabs.query({
+              url: ["https://bilibili.com/video/*", "https://www.bilibili.com/video/*"],
+            });
+            debugLog("[Bilibili Digest BG] Any Bilibili tabs:", tabs.length);
+          }
         }
 
         if (tabs[0]) {
           debugLog(
-            "[YouTube Digest BG] Sending to tab:",
+            "[Bilibili Digest BG] Sending to tab:",
             tabs[0].id,
             "URL:",
             tabs[0].url,
           );
-          let response = await chrome.tabs.sendMessage(
-            tabs[0].id,
-            message.payload,
-          );
-
-          // For getVideoInfo, PREFER YouTube's own player data over the
-          // DOM scrape. The player's videoDetails is canonical: its `author`
-          // is always THIS video's channel and its `shortDescription` is the
-          // full text. The DOM scrape is unreliable — e.g. on a playlist page
-          // it grabbed the playlist owner's name ("Zara Zhang") instead of the
-          // real channel ("Replit and Stripe"), and its description is
-          // truncated while the box is collapsed. We fall back to the DOM
-          // only for fields the player didn't provide.
-          if (message.payload?.action === "getVideoInfo") {
-            const playerInfo = await getPlayerVideoDetails(tabs[0].id);
-            if (playerInfo) {
-              response = {
-                title: playerInfo.title || response?.title || "",
-                channelName:
-                  playerInfo.channelName || response?.channelName || "",
-                duration: playerInfo.duration || response?.duration || 0,
-                description:
-                  playerInfo.description || response?.description || "",
-              };
+          let response;
+          try {
+            response = await chrome.tabs.sendMessage(tabs[0].id, message.payload);
+          } catch (error) {
+            if (isClosedTabError(error)) {
+              const replacementTabs = await chrome.tabs.query({
+                active: true,
+                lastFocusedWindow: true,
+              });
+              const replacement = replacementTabs.find((candidate) =>
+                BilibiliAdapter.parseVideoUrl(candidate?.url || ""),
+              );
+              if (!replacement?.id) {
+                sendResponse({ success: false, error: "No active Bilibili tab found." });
+                return;
+              }
+              response = await chrome.tabs.sendMessage(replacement.id, message.payload);
+            } else if (isUnavailableBilibiliTabError(error)) {
+              // The panel may outlive the Bilibili page's host access. Playback
+              // tracking should stop quietly instead of creating an extension error.
+              sendResponse({
+                success: false,
+                error: "The Bilibili tab is no longer available for playback tracking.",
+              });
+              return;
+            } else if (!String(error?.message || error).includes("Receiving end does not exist")) {
+              throw error;
+            } else {
+              // The extension may have reloaded after this Bilibili tab loaded.
+              // Load the receiver into this exact tab, then retry the message once.
+              await ensureBilibiliContentScript(tabs[0].id);
+              response = await chrome.tabs.sendMessage(tabs[0].id, message.payload);
             }
           }
 
-          debugLog("[YouTube Digest BG] Got response from content:", response);
+          debugLog("[Bilibili Digest BG] Got response from content:", response);
           sendResponse({ success: true, response });
         } else {
-          debugLog("[YouTube Digest BG] No YouTube tab found");
-          sendResponse({ success: false, error: "No YouTube tab found" });
+          debugLog("[Bilibili Digest BG] No Bilibili tab found");
+          sendResponse({ success: false, error: "No Bilibili tab found" });
         }
       } catch (err) {
-        console.error("[YouTube Digest BG] Relay error:", err.message);
+        if (isClosedTabError(err)) {
+          sendResponse({ success: false, error: "The Bilibili tab changed before playback could update." });
+          return;
+        }
+        console.error("[Bilibili Digest BG] Relay error:", err.message);
         sendResponse({ success: false, error: err.message });
       }
     })();
@@ -534,273 +785,132 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 });
 
-/**
- * Reads the current video's full details straight from YouTube's player.
- *
- * Content scripts live in an isolated world and can't touch the page's own
- * JavaScript. But with the "scripting" permission we can run a tiny function
- * in the page's MAIN world, where YouTube's player object lives. Its
- * getPlayerResponse() carries videoDetails with the FULL description —
- * unlike the DOM, which truncates it until the user clicks "...more".
- *
- * Returns null on any failure so callers can fall back to DOM scraping.
- */
-async function getPlayerVideoDetails(tabId) {
-  try {
-    const results = await chrome.scripting.executeScript({
-      target: { tabId },
-      world: "MAIN",
-      func: () => {
-        try {
-          const player = document.getElementById("movie_player");
-          const details = player?.getPlayerResponse?.()?.videoDetails;
-          if (!details) return null;
-          return {
-            title: details.title || "",
-            channelName: details.author || "",
-            description: details.shortDescription || "",
-            duration: Number(details.lengthSeconds) || 0,
-          };
-        } catch (e) {
-          return null;
-        }
-      },
-    });
-    return results?.[0]?.result || null;
-  } catch (e) {
-    console.warn("[YouTube Digest BG] Player details unavailable:", e.message);
-    return null;
+// ============================================================
+// BILIBILI NATIVE SUBTITLES
+// ============================================================
+function normalizeSubtitleUrl(value) {
+  const url = new URL(String(value || ""), "https://www.bilibili.com");
+  const allowedHost =
+    url.hostname === "bilibili.com" ||
+    url.hostname.endsWith(".bilibili.com") ||
+    url.hostname === "hdslb.com" ||
+    url.hostname.endsWith(".hdslb.com");
+  if (url.protocol !== "https:" || !allowedHost) {
+    throw new Error("不支持的 Bilibili 字幕地址。");
   }
+  return url.toString();
 }
 
-// ============================================================
-// TRANSCRIPT FETCHING VIA SUPADATA API
-// ============================================================
+function formatTranscriptTimestamp(seconds) {
+  const safeSeconds = Math.max(0, Math.floor(Number(seconds) || 0));
+  const minutes = Math.floor(safeSeconds / 60);
+  return `${minutes}:${String(safeSeconds % 60).padStart(2, "0")}`;
+}
 
-/**
- * Fetches the transcript for a YouTube video using Supadata API.
- *
- * Supadata is a specialized service that reliably extracts transcripts
- * from YouTube videos. It handles all the complexity of parsing YouTube's
- * internal data structures, dealing with different caption formats, etc.
- *
- * API Docs: https://docs.supadata.ai
- *
- * @param {string} videoId - The YouTube video ID (e.g., "dQw4w9WgXcQ")
- * @returns {Object} - { success, transcript, transcriptText, language } or { success: false, error }
- */
-async function handleFetchTranscript(videoId) {
+function buildTranscriptSuccess(transcript) {
+  const entries = Array.isArray(transcript?.entries) ? transcript.entries : [];
+  if (!entries.length) {
+    return {
+      success: false,
+      error: "EMPTY_TRANSCRIPT",
+      message: "原生字幕不包含可用内容。",
+    };
+  }
+  return {
+    success: true,
+    source: transcript.source,
+    transcript: entries,
+    transcriptText: entries.map((entry) => entry.text).join(" "),
+    transcriptTextTimestamped: entries
+      .map((entry) => `[${formatTranscriptTimestamp(entry.start)}] ${entry.text}`)
+      .join("\n"),
+    language: transcript.language,
+  };
+}
+
+function mapNativeSubtitleHttpError(status) {
+  if (status === 401 || status === 403) {
+    return {
+      success: false,
+      error: "NO_TRANSCRIPT",
+      message: "字幕需要登录或没有访问权限。",
+    };
+  }
+  if (status === 404) {
+    return {
+      success: false,
+      error: "NO_TRANSCRIPT",
+      message: "字幕地址不存在或已失效。",
+    };
+  }
+  return {
+    success: false,
+    error: "NATIVE_SUBTITLE_UNAVAILABLE",
+    message: "暂时无法读取原生字幕。",
+  };
+}
+
+async function handleFetchTranscript(video, tabId) {
   try {
-    const settings = await getSettings();
-    if (!settings.supadataApiKey) {
-      return {
-        success: false,
-        error: "NO_SUPADATA_KEY",
-        message: "Supadata API key not configured. Open YouTube Digest Settings.",
-      };
+    const context = BilibiliAdapter.normalizeVideoContext(video);
+    if (!Number.isInteger(tabId)) {
+      throw new Error("缺少 Bilibili 标签页 ID。");
     }
-
-    // Share only the canonical watch URL. This strips playlist, referral,
-    // timestamp, and other browsing parameters from the active tab URL.
-    const canonicalVideoUrl = YTD_SETTINGS.canonicalYouTubeUrl(videoId);
-    // Using the universal transcript endpoint with text=false to get timestamped chunks
-    const apiUrl = new URL("https://api.supadata.ai/v1/transcript");
-    apiUrl.searchParams.set("url", canonicalVideoUrl);
-    apiUrl.searchParams.set("text", "false"); // Get timestamped chunks, not plain text
-    apiUrl.searchParams.set("lang", "en"); // Prefer English
-    // Caption-only product scope: never fall back to paid AI transcription.
-    apiUrl.searchParams.set("mode", "native");
-
-    // Make the API request
-    const response = await fetch(apiUrl.toString(), {
-      method: "GET",
-      headers: {
-        "x-api-key": settings.supadataApiKey,
-      },
-    });
-
-    // Handle async jobs (for videos > 20 minutes, Supadata returns a job ID)
-    if (response.status === 202) {
-      const jobData = await response.json();
-      // Poll for the result
-      return await pollTranscriptJob(jobData.jobId, settings.supadataApiKey);
-    }
-
-    if (response.status === 206) {
+    const page = await getBilibiliNativeSubtitleMetadata(context);
+    const subtitleTracks = page?.subtitleTracks || [];
+    const track = BilibiliAdapter.chooseOfficialTrack(
+      subtitleTracks.filter((candidate) => candidate?.subtitle_url),
+      page?.pageLanguage,
+    );
+    if (!track?.subtitle_url) {
       return {
         success: false,
         error: "NO_TRANSCRIPT",
-        message: "No native subtitle track is available for this video.",
+        message: page.needLoginSubtitle
+          ? "B 站未向扩展返回字幕（该视频要求登录访问）。请确认 Chrome 未阻止 bilibili.com Cookie 后重试。"
+          : "此分 P 没有可访问的原生字幕。",
       };
     }
 
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}));
-      if (response.status === 401) {
-        return {
-          success: false,
-          error: "INVALID_SUPADATA_KEY",
-          message: "Your Supadata API key is invalid. Open YouTube Digest Settings.",
-        };
-      }
-      if (response.status === 404) {
-        return {
-          success: false,
-          error: "NO_TRANSCRIPT",
-          message: "No subtitles found for this video.",
-        };
-      }
-      if (response.status === 429) {
-        return {
-          success: false,
-          error: "RATE_LIMITED",
-          message:
-            "Supadata rate limit reached. Please wait a minute and try again.",
-        };
-      }
-      throw new Error(
-        errorData.message || `Supadata API error: ${response.status}`,
-      );
+    const subtitlePayload = await getBilibiliSubtitleBody(track.subtitle_url);
+    if (subtitlePayload.status && subtitlePayload.status >= 400) {
+      return mapNativeSubtitleHttpError(subtitlePayload.status);
     }
-
-    const data = await response.json();
-
-    // Parse the response into our internal format
-    // Supadata returns: { content: [{ text, offset, duration, lang }], lang, availableLangs }
-    const transcript = [];
-    let transcriptTextPlain = ""; // Plain text for display/export
-    let transcriptTextTimestamped = ""; // Timestamped text for AI analysis
-
-    if (data.content && Array.isArray(data.content)) {
-      for (const chunk of data.content) {
-        if (chunk.text) {
-          // Clean up caption artifacts:
-          // ">>" = speaker change marker from YouTube auto-captions
-          const cleanText = chunk.text.replace(/>> ?/g, "").trim();
-          if (!cleanText) continue; // Skip if nothing left after cleanup
-
-          // offset is in milliseconds, convert to seconds
-          const startSeconds = Math.floor((chunk.offset || 0) / 1000);
-          const minutes = Math.floor(startSeconds / 60);
-          const seconds = startSeconds % 60;
-          const timestamp = `${minutes}:${String(seconds).padStart(2, "0")}`;
-
-          transcript.push({
-            text: cleanText,
-            start: startSeconds,
-            duration: Math.floor((chunk.duration || 0) / 1000),
-            language: chunk.lang || data.lang || null,
-          });
-
-          // Plain text without timestamps (for display/export)
-          transcriptTextPlain += cleanText + " ";
-
-          // Timestamped text for DeepSeek (format: [MM:SS] text)
-          // This allows the model to reference actual transcript positions.
-          transcriptTextTimestamped += `[${timestamp}] ${cleanText}\n`;
-        }
-      }
-    }
-
-    if (transcript.length === 0) {
+    const transcript = BilibiliAdapter.normalizeNativeSubtitle(
+      subtitlePayload,
+      track,
+    );
+    return buildTranscriptSuccess(transcript);
+  } catch (error) {
+    console.error("Bilibili native subtitle fetch error:", error);
+    if (error?.code === "VIDEO_CONTEXT_CHANGED") {
       return {
         success: false,
-        error: "EMPTY_TRANSCRIPT",
-        message: "Supadata returned an empty transcript for this video.",
+        error: "VIDEO_CONTEXT_CHANGED",
+        message: "视频已切换；请重新开始分析。",
       };
     }
-
-    return {
-      success: true,
-      transcript: transcript,
-      transcriptText: transcriptTextPlain.trim(), // For display
-      transcriptTextTimestamped: transcriptTextTimestamped.trim(), // For AI
-      language: typeof data.lang === "string" ? data.lang : null,
-    };
-  } catch (error) {
-    console.error("Transcript fetch error:", error);
+    if (error?.code === "BILIBILI_SUBTITLE_API_UNREACHABLE") {
+      return {
+        success: false,
+        error: "NATIVE_SUBTITLE_UNAVAILABLE",
+        message: "无法连接 B 站官方字幕接口。请检查网络或浏览器扩展拦截设置后重试。",
+      };
+    }
+    if (error?.code === "BILIBILI_SUBTITLE_FILE_UNREACHABLE") {
+      return {
+        success: false,
+        error: "NATIVE_SUBTITLE_UNAVAILABLE",
+        message: "B 站官方字幕文件无法访问。请稍后重试。",
+      };
+    }
+    if (Number.isInteger(error?.status)) return mapNativeSubtitleHttpError(error.status);
     return {
       success: false,
-      error: error.message || "Failed to fetch transcript",
+      error: "NATIVE_SUBTITLE_UNAVAILABLE",
+      message: "暂时无法读取原生字幕。",
     };
   }
-}
-
-/**
- * Polls for transcript job completion (for long videos).
- * Supadata processes videos > 20 minutes asynchronously.
- *
- * @param {string} jobId - The job ID returned by the initial request
- * @returns {Object} - Same format as handleFetchTranscript
- */
-async function pollTranscriptJob(jobId, supadataApiKey) {
-  const maxAttempts = 60; // Max 60 seconds of polling
-  const pollInterval = 1000; // Poll every 1 second
-
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    // Wait before polling
-    await new Promise((resolve) => setTimeout(resolve, pollInterval));
-
-    const response = await fetch(
-      `https://api.supadata.ai/v1/transcript/${encodeURIComponent(jobId)}`,
-      {
-        headers: { "x-api-key": supadataApiKey },
-      },
-    );
-
-    if (!response.ok) {
-      throw new Error(`Job polling failed: ${response.status}`);
-    }
-
-    const data = await response.json();
-
-    if (data.status === "completed") {
-      // Parse the completed transcript
-      const transcript = [];
-      let transcriptTextPlain = "";
-      let transcriptTextTimestamped = "";
-
-      if (data.content && Array.isArray(data.content)) {
-        for (const chunk of data.content) {
-          if (chunk.text) {
-            // Clean up caption artifacts (">>" = speaker change marker)
-            const cleanText = chunk.text.replace(/>> ?/g, "").trim();
-            if (!cleanText) continue;
-
-            const startSeconds = Math.floor((chunk.offset || 0) / 1000);
-            const minutes = Math.floor(startSeconds / 60);
-            const seconds = startSeconds % 60;
-            const timestamp = `${minutes}:${String(seconds).padStart(2, "0")}`;
-
-            transcript.push({
-              text: cleanText,
-              start: startSeconds,
-              duration: Math.floor((chunk.duration || 0) / 1000),
-              language: chunk.lang || data.lang || null,
-            });
-            transcriptTextPlain += cleanText + " ";
-            transcriptTextTimestamped += `[${timestamp}] ${chunk.text}\n`;
-          }
-        }
-      }
-
-      return {
-        success: true,
-        transcript: transcript,
-        transcriptText: transcriptTextPlain.trim(),
-        transcriptTextTimestamped: transcriptTextTimestamped.trim(),
-        language: typeof data.lang === "string" ? data.lang : null,
-      };
-    }
-
-    if (data.status === "failed") {
-      throw new Error("Transcript processing failed");
-    }
-
-    // Status is 'queued' or 'active' — keep polling
-  }
-
-  throw new Error("Transcript processing timed out");
 }
 
 // ============================================================
@@ -864,6 +974,7 @@ async function handleAnalyzeTranscript(
   channelName,
   videoDescription,
   videoDuration,
+  outputLanguage,
 ) {
   try {
     const settings = await getSettings();
@@ -871,7 +982,7 @@ async function handleAnalyzeTranscript(
       return {
         success: false,
         error: "NO_AI_KEY",
-        message: "DeepSeek API key not configured. Open YouTube Digest Settings.",
+        message: "未配置 DeepSeek API 密钥，请打开 Bilibili Digest 设置。",
       };
     }
 
@@ -913,6 +1024,7 @@ async function handleAnalyzeTranscript(
       channelName: channelName || "Unknown",
       videoDescription: videoDescription || "No description available",
       transcriptText,
+      outputLanguage: normalizeAnalysisOutputLanguage(outputLanguage),
     };
     const systemPrompt = await loadPromptSection(
       "analysis.md",
@@ -925,7 +1037,7 @@ async function handleAnalyzeTranscript(
       promptVariables,
     );
 
-    debugLog("[YouTube Digest] Requesting video analysis", settings.aiModel);
+    debugLog("[Bilibili Digest] Requesting video analysis", settings.aiModel);
     const { text: responseText } = await requestAiCompletion({
       maxTokens: 8192,
       responseFormat: { type: "json_object" },
@@ -952,14 +1064,14 @@ async function handleAnalyzeTranscript(
       return {
         success: false,
         error: "INVALID_AI_KEY",
-        message: "DeepSeek rejected the API key.",
+        message: "DeepSeek 拒绝了该 API 密钥。",
       };
     }
     if (error.status === 429) {
       return {
         success: false,
         error: "RATE_LIMITED",
-        message: "DeepSeek rate-limited this request. Try again shortly.",
+        message: "DeepSeek 限制了此请求，请稍后重试。",
       };
     }
     return {
@@ -1044,25 +1156,6 @@ function validateAndFixTimestamps(analysis, maxSeconds) {
 }
 
 // ============================================================
-// VIDEO INFO EXTRACTION
-// ============================================================
-
-/**
- * Gets video info (title, channel, description) from the active YouTube tab.
- * We do this by asking the content script to read the page.
- */
-async function handleGetVideoInfo(tabId) {
-  try {
-    const response = await chrome.tabs.sendMessage(tabId, {
-      action: "getVideoInfo",
-    });
-    return response;
-  } catch (error) {
-    return { title: "", channelName: "", description: "" };
-  }
-}
-
-// ============================================================
 // EXPLAIN SELECTION
 // ============================================================
 
@@ -1085,34 +1178,57 @@ async function handleGetVideoInfo(tabId) {
  */
 async function handleSaveNote(
   videoId,
+  video,
   timestamp,
   videoTitle,
   channelName,
+  tabId,
+  videoUrl,
 ) {
   try {
-    const canonicalVideoUrl = YTD_SETTINGS.canonicalYouTubeUrl(videoId);
+    let resolvedVideo;
+    try {
+      resolvedVideo = BilibiliAdapter.normalizeVideoContext(video);
+    } catch {
+      const resolved = await getBilibiliVideoContext(videoUrl || video?.url || "");
+      if (!resolved.success) {
+        return {
+          success: false,
+          error: resolved.error || "未能读取当前 B 站分 P。",
+        };
+      }
+      resolvedVideo = resolved.video;
+    }
+
+    const resolvedVideoId = BilibiliAdapter.createVideoKey(resolvedVideo);
+    const canonicalVideoUrl = BD_SETTINGS.canonicalVideoUrl(resolvedVideo);
     const safeTimestamp = Math.max(0, Math.floor(Number(timestamp) || 0));
 
     // First, try to get the transcript from the digest cache. The side panel
     // saves digests to chrome.storage.LOCAL — this used to look in
     // storage.session (the wrong store), so it missed every time and
-    // refetched the transcript from Supadata on every saved note.
+    // re-read the transcript source on every saved note.
     let transcript = null;
     try {
-      const cached = await chrome.storage.local.get(`digest_${videoId}`);
-      if (cached[`digest_${videoId}`]?.transcript) {
-        transcript = cached[`digest_${videoId}`].transcript;
-        debugLog("[YouTube Digest] Using cached transcript for note");
+      const cached = await chrome.storage.local.get(`digest_${resolvedVideoId}`);
+      if (cached[`digest_${resolvedVideoId}`]?.transcript) {
+        transcript = cached[`digest_${resolvedVideoId}`].transcript;
+        debugLog("[Bilibili Digest] Using cached transcript for note");
       }
     } catch (e) {
-      debugLog("[YouTube Digest] No cached transcript, fetching...");
+      debugLog("[Bilibili Digest] No cached transcript is available for this note");
     }
 
-    // If no cached transcript, fetch it
+    // The player button must work before the side panel has cached this part.
+    // Follow the same native-subtitle path as analysis; do not start local audio
+    // transcription from a note action.
     if (!transcript) {
-      const transcriptResult = await handleFetchTranscript(videoId);
+      const transcriptResult = await handleFetchTranscript(resolvedVideo, tabId);
       if (!transcriptResult.success) {
-        return { success: false, error: "Could not fetch transcript" };
+        return {
+          success: false,
+          error: transcriptResult.message || "无法读取当前分 P 的原生字幕。",
+        };
       }
       transcript = transcriptResult.transcript;
     }
@@ -1189,7 +1305,7 @@ async function handleSaveNote(
       beforeLine,
       afterLine,
       contextLines.join(" "),
-      videoTitle,
+      videoTitle || resolvedVideo.title,
     );
 
     // Format timestamp as MM:SS
@@ -1198,18 +1314,22 @@ async function handleSaveNote(
     const formattedTimestamp = `${minutes}:${String(seconds).padStart(2, "0")}`;
 
     // Create timestamped URL
-    const timestampedUrl = `${canonicalVideoUrl}&t=${safeTimestamp}s`;
+    const timestamped = new URL(canonicalVideoUrl);
+    timestamped.searchParams.set("t", String(safeTimestamp));
+    const timestampedUrl = timestamped.toString();
 
     // Create the note object
     const note = {
       id: `note_${Date.now()}`,
-      videoId: videoId,
+      videoId: resolvedVideoId,
       videoTitle:
         typeof videoTitle === "string"
           ? videoTitle.slice(0, 500)
-          : "Untitled Video",
+          : (resolvedVideo.title || "Untitled Video").slice(0, 500),
       channelName:
-        typeof channelName === "string" ? channelName.slice(0, 300) : "",
+        typeof channelName === "string"
+          ? channelName.slice(0, 300)
+          : (resolvedVideo.channelName || "").slice(0, 300),
       timestamp: formattedTimestamp,
       timestampSeconds: safeTimestamp,
       timestampedUrl: timestampedUrl,
@@ -1226,7 +1346,7 @@ async function handleSaveNote(
 
     return { success: true, note };
   } catch (error) {
-    console.error("[YouTube Digest] Save note error:", error);
+    console.error("[Bilibili Digest] Save note error:", error);
     return { success: false, error: error.message };
   }
 }
@@ -1249,7 +1369,7 @@ async function cleanupNoteText(
   }
 
   try {
-    debugLog("[YouTube Digest] Requesting note cleanup");
+    debugLog("[Bilibili Digest] Requesting note cleanup");
     const variables = {
       videoTitle: videoTitle || "Unknown",
       fullContext,
@@ -1286,7 +1406,7 @@ async function cleanupNoteText(
       }
     } catch (parseError) {
       console.warn(
-        "[YouTube Digest] JSON parse failed for note, stripping preambles:",
+        "[Bilibili Digest] JSON parse failed for note, stripping preambles:",
         parseError,
       );
       result = result.replace(
@@ -1304,7 +1424,7 @@ async function cleanupNoteText(
 
     return result.slice(0, 3000);
   } catch (e) {
-    console.error("[YouTube Digest] Cleanup error:", e);
+    console.error("[Bilibili Digest] Cleanup error:", e);
   }
 
   // Return combined raw text if cleanup fails
@@ -1371,7 +1491,7 @@ async function handleExplainSelection(
       return {
         success: false,
         error: "NO_AI_KEY",
-        message: "DeepSeek API key not configured.",
+        message: "未配置 DeepSeek API 密钥。",
       };
     }
 
@@ -1391,7 +1511,7 @@ async function handleExplainSelection(
       variables,
     );
 
-    debugLog("[YouTube Digest] Requesting selection explanation");
+    debugLog("[Bilibili Digest] Requesting selection explanation");
     const { text: explanation } = await requestAiCompletion({
       maxTokens: 1024,
       messages: [
@@ -1414,7 +1534,7 @@ async function handleExplainSelection(
 }
 
 // ============================================================
-// TRANSLATION — Translate transcript batches into Simplified Chinese
+// TRANSLATION — Translate transcript batches into Simplified Chinese or English
 // ============================================================
 // Uses a low temperature for consistent, natural translations.
 
@@ -1422,17 +1542,17 @@ async function handleExplainSelection(
  * Shared base rules that every translation prompt includes.
  * These ensure translations sound natural rather than machine-translated.
  *
- * @param {string} targetLanguage - Must be 'zh'
+ * @param {string} targetLanguage - 'zh' or 'en'
  * @returns {Promise<string>} - The base translation rules
  */
 async function getTranslationBaseRules(targetLanguage) {
-  if (targetLanguage !== "zh") {
-    throw new Error(`Unsupported translation target: ${targetLanguage}`);
+  if (targetLanguage !== "zh" && targetLanguage !== "en") {
+    throw new Error(`不支持的翻译目标：${targetLanguage}`);
   }
-  const langName = "Simplified Chinese";
+  const langName = targetLanguage === "zh" ? "Simplified Chinese" : "English";
   const langSpecific = await loadPromptSection(
     "translation.md",
-    "Chinese rules",
+    targetLanguage === "zh" ? "Chinese rules" : "English rules",
   );
   return loadPromptSection("translation.md", "Shared base rules", {
     langName,
@@ -1443,7 +1563,7 @@ async function getTranslationBaseRules(targetLanguage) {
 function validateTranscriptBatchRequest(content) {
   const segments = content?.segments;
   if (!Array.isArray(segments) || segments.length < 1 || segments.length > 4) {
-    throw new Error("Transcript translation requires 1 to 4 segments");
+    throw new Error("字幕翻译需要 1 至 4 个片段。");
   }
 
   const seenIds = new Set();
@@ -1452,22 +1572,26 @@ function validateTranscriptBatchRequest(content) {
     const id = typeof segment?.id === "string" ? segment.id.trim() : "";
     const text = typeof segment?.text === "string" ? segment.text.trim() : "";
     if (!/^[A-Za-z0-9:_-]{1,128}$/.test(id) || seenIds.has(id)) {
-      throw new Error("Transcript translation segment IDs must be unique and stable");
+      throw new Error("字幕翻译片段 ID 必须唯一且稳定。");
     }
     if (!text || text.length > 4000) {
-      throw new Error("Transcript translation segment text is invalid or too long");
+      throw new Error("字幕翻译片段文本无效或过长。");
     }
     seenIds.add(id);
     totalCharacters += text.length;
     return { id, text };
   });
   if (totalCharacters > 12000) {
-    throw new Error("Transcript translation batch is too large");
+    throw new Error("字幕翻译批次过大。");
   }
   return normalized;
 }
 
-function looksLikeChineseTranslation(text, sourceText) {
+function looksLikeTargetLanguageTranslation(text, sourceText, targetLanguage) {
+  if (targetLanguage === "en") {
+    const hanCharacters = (sourceText.match(/[\u3400-\u9fff]/g) || []).length;
+    return hanCharacters < 3 || /[A-Za-z]/.test(text);
+  }
   const latinLetters = (sourceText.match(/[A-Za-z]/g) || []).length;
   if (latinLetters < 20) return true;
   return /[\u3400-\u9fff]/.test(text);
@@ -1475,9 +1599,9 @@ function looksLikeChineseTranslation(text, sourceText) {
 
 /**
  * Aligns untrusted model output by exact stable ID. Missing, duplicated,
- * unknown, empty, or clearly non-Chinese values become explicit row errors.
+ * unknown, empty, or values in the wrong target language become explicit row errors.
  */
-function normalizeTranslatedSegmentBatch(parsed, sourceSegments) {
+function normalizeTranslatedSegmentBatch(parsed, sourceSegments, targetLanguage = "zh") {
   const candidates = Array.isArray(parsed?.segments) ? parsed.segments : [];
   const sourceById = new Map(sourceSegments.map((segment) => [segment.id, segment]));
   const translatedById = new Map();
@@ -1493,7 +1617,7 @@ function normalizeTranslatedSegmentBatch(parsed, sourceSegments) {
     }
     const text = candidate.text.trim();
     const source = sourceById.get(candidate.id);
-    if (text && looksLikeChineseTranslation(text, source.text)) {
+    if (text && looksLikeTargetLanguageTranslation(text, source.text, targetLanguage)) {
       translatedById.set(candidate.id, text);
     }
   });
@@ -1504,7 +1628,7 @@ function normalizeTranslatedSegmentBatch(parsed, sourceSegments) {
       text: translatedById.get(source.id) || "",
       error: translatedById.has(source.id)
         ? ""
-        : "Missing or invalid Chinese translation",
+        : `Missing or invalid ${targetLanguage === "zh" ? "Chinese" : "English"} translation`,
     })),
   };
 }
@@ -1513,7 +1637,7 @@ function normalizeTranslatedSegmentBatch(parsed, sourceSegments) {
  * Translates content using DeepSeek.
  * @param {Object} content - JSON object containing semantic transcript segments
  * @param {string} contentType - Must be 'transcriptBatch'
- * @param {string} targetLanguage - 'zh' for Simplified Chinese
+ * @param {string} targetLanguage - 'zh' for Simplified Chinese or 'en' for English
  * @param {string} videoTitle - The video title (for context)
  * @returns {Object} - { success, translatedContent } or { success: false, error }
  */
@@ -1524,7 +1648,7 @@ async function handleTranslateContent(
   videoTitle,
 ) {
   try {
-    if (targetLanguage !== "zh") {
+    if (targetLanguage !== "zh" && targetLanguage !== "en") {
       return {
         success: false,
         error: `Unsupported translation target: ${String(targetLanguage)}`,
@@ -1539,11 +1663,11 @@ async function handleTranslateContent(
 
     const settings = await getSettings();
     if (!settings.aiApiKey) {
-      return { success: false, error: "DeepSeek API key not configured" };
+      return { success: false, error: "未配置 DeepSeek API 密钥。" };
     }
 
     const sourceSegments = validateTranscriptBatchRequest(content);
-    const langName = "Simplified Chinese";
+    const langName = targetLanguage === "zh" ? "Simplified Chinese" : "English";
     const baseRules = await getTranslationBaseRules(targetLanguage);
     const systemPrompt = await loadPromptSection(
       "translation.md",
@@ -1565,29 +1689,50 @@ async function handleTranslateContent(
       userContent,
       translationOptions,
     );
+    let parsed = null;
+    let needsRetry = result.code === "EMPTY_AI_RESPONSE";
 
-    // DeepSeek JSON mode can rarely return an empty content string. The prompt
-    // already requires JSON, so retry once without response_format.
-    if (!result.success && result.code === "EMPTY_AI_RESPONSE") {
-      result = await callAiTranslation(systemPrompt, userContent, {
-        temperature: translationOptions.temperature,
-        maxTokens: translationOptions.maxTokens,
-      });
+    if (result.success) {
+      try {
+        parsed = parseLooseJson(result.text);
+      } catch {
+        needsRetry = true;
+      }
+    } else if (!needsRetry) {
+      return result;
     }
-    if (!result.success) return result;
 
-    const parsed = parseLooseJson(result.text);
-    const aligned = normalizeTranslatedSegmentBatch(parsed, sourceSegments);
+    // JSON mode can still yield malformed content (for example, an unescaped
+    // quotation mark inside a translated sentence). Retry that one batch once
+    // with a strict reminder and without response_format.
+    if (needsRetry) {
+      result = await callAiTranslation(
+        `${systemPrompt}\n\nReturn exactly one syntactically valid JSON object. Escape quotation marks inside string values. Do not include prose or code fences.`,
+        userContent,
+        {
+          temperature: translationOptions.temperature,
+          maxTokens: translationOptions.maxTokens,
+        },
+      );
+      if (!result.success) return result;
+      parsed = parseLooseJson(result.text);
+    }
+
+    const aligned = normalizeTranslatedSegmentBatch(
+      parsed,
+      sourceSegments,
+      targetLanguage,
+    );
     if (!aligned.segments.some((segment) => segment.text)) {
       return {
         success: false,
-        error: "Translation returned no valid Chinese segments",
+        error: `翻译未返回有效的${targetLanguage === "zh" ? "中文" : "英文"}片段。`,
       };
     }
     return { success: true, translatedContent: aligned };
   } catch (error) {
-    console.error("[YouTube Digest] Translation error:", error);
-    return { success: false, error: error.message || "Translation failed" };
+    console.error("[Bilibili Digest] Translation error:", error);
+    return { success: false, error: error.message || "翻译失败。" };
   }
 }
 
@@ -1620,7 +1765,7 @@ async function callAiTranslation(
     if (error.status === 429) {
       return {
         success: false,
-        error: "Rate limited — try again in a moment",
+        error: "请求过于频繁，请稍后重试。",
         code: "RATE_LIMITED",
       };
     }
@@ -1628,11 +1773,130 @@ async function callAiTranslation(
   }
 }
 
+async function localFetch(path, options = {}) {
+  return fetch(`${LOCAL_TRANSCRIBER_URL}${path}`, options);
+}
+
+function normalizeAnalysisOutputLanguage(outputLanguage) {
+  if (outputLanguage === "Simplified Chinese" || outputLanguage === "English") {
+    return outputLanguage;
+  }
+  return "the transcript's original language";
+}
+
+async function checkLocalTranscriber() {
+  try {
+    const response = await localFetch("/v1/health");
+    const health = await response.json();
+    return response.ok && health.listenAddress === "127.0.0.1:8765"
+      ? { status: "ready" }
+      : { status: "not-running" };
+  } catch {
+    return { status: "not-running" };
+  }
+}
+
+async function ensureLocalPairing() {
+  const stored = await chrome.storage.local.get(LOCAL_TRANSCRIBER_TOKEN_KEY);
+  const token = stored[LOCAL_TRANSCRIBER_TOKEN_KEY] || crypto.randomUUID();
+  const response = await localFetch("/v1/pair", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token }),
+  });
+  if (!response.ok) throw new Error("无法与本地转写服务配对。");
+  await chrome.storage.local.set({ [LOCAL_TRANSCRIBER_TOKEN_KEY]: token });
+  return token;
+}
+
+async function ensureOffscreenDocument() {
+  const hasDocument = await chrome.offscreen.hasDocument?.();
+  if (hasDocument) return;
+  await chrome.offscreen.createDocument({
+    url: "offscreen.html",
+    reasons: ["USER_MEDIA"],
+    justification: "Record user-confirmed Bilibili tab audio for local Whisper transcription",
+  });
+}
+
+async function startLocalTranscription({ video, tabId }) {
+  const context = BilibiliAdapter.normalizeVideoContext(video);
+  const page = await chrome.tabs.sendMessage(tabId, { action: "getBilibiliContext" });
+  const active = BilibiliAdapter.normalizeVideoContext(page);
+  if (BilibiliAdapter.createVideoKey(context) !== BilibiliAdapter.createVideoKey(active)) {
+    throw new Error("当前 Bilibili 分 P 已变化，请重新开始。 ");
+  }
+  if ((await checkLocalTranscriber()).status !== "ready") {
+    return { success: false, message: "本地转写服务未运行。" };
+  }
+  const token = await ensureLocalPairing();
+  const createResponse = await localFetch("/v1/jobs", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-BD-Local-Token": token },
+    body: JSON.stringify({ video: context }),
+  });
+  if (!createResponse.ok) throw new Error("无法创建本地转写任务。 ");
+  const { jobId } = await createResponse.json();
+  localTranscriptionJobs.set(jobId, {
+    jobId,
+    tabId,
+    token,
+    videoKey: BilibiliAdapter.createVideoKey(context),
+  });
+  try {
+    const playback = await chrome.tabs.sendMessage(tabId, {
+      action: "playFromStartAtNormalSpeed",
+    });
+    if (!playback?.success) throw new Error(playback?.error || "无法开始播放。 ");
+    await ensureOffscreenDocument();
+    const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
+    await chrome.runtime.sendMessage({
+      action: "startCapture",
+      streamId,
+      jobId,
+      token,
+      localBaseUrl: LOCAL_TRANSCRIBER_URL,
+      chunkMillis: 300000,
+    });
+    return { success: true, jobId };
+  } catch (error) {
+    await cancelLocalTranscription(jobId, "start-failed");
+    await chrome.tabs.sendMessage(tabId, { action: "restorePlaybackRate" }).catch(() => {});
+    throw error;
+  }
+}
+
+async function cancelLocalTranscription(jobId, reason) {
+  const job = localTranscriptionJobs.get(jobId);
+  if (!job) return;
+  await chrome.runtime.sendMessage({ action: "cancelCapture", jobId, reason }).catch(() => {});
+  await localFetch(`/v1/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: "POST",
+    headers: { "X-BD-Local-Token": job.token },
+  }).catch(() => {});
+  await chrome.tabs.sendMessage(job.tabId, { action: "restorePlaybackRate" }).catch(() => {});
+  localTranscriptionJobs.delete(jobId);
+}
+
 // Pure validators are exposed for the repository's Node tests only.
 globalThis.__YTD_TRANSLATION_TESTING__ = {
   requestAiCompletion,
   callAiTranslation,
+  handleAnalyzeTranscript,
   validateTranscriptBatchRequest,
   normalizeTranslatedSegmentBatch,
+  normalizeAnalysisOutputLanguage,
   handleTranslateContent,
+};
+
+globalThis.__BD_TRANSCRIPT_TESTING__ = {
+  handleFetchTranscript,
+  handleSaveNote,
+  normalizeSubtitleUrl,
+  buildTranscriptSuccess,
+  mapNativeSubtitleHttpError,
+  ensureBilibiliContentScript,
+  getBilibiliVideoContext,
+  getBilibiliNativeSubtitleMetadata,
+  refreshExistingBilibiliContentScripts,
 };

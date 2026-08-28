@@ -7,6 +7,7 @@ config.js
 # Planning / intermediate files (kept local, not published)
 architecture.excalidraw
 explainer-video/
+docs/superpowers/
 
 # Tooling & agent workspaces
 .agents/
@@ -23,3 +24,13 @@ dist/
 .env.*
 *.pem
 *.key
+
+# Local-only Whisper assets
+local-transcriber/.venv/
+local-transcriber/models/
+local-transcriber/runtime/
+local-transcriber/tmp/
+__pycache__/
+*.py[cod]
+/.pytest_cache/
+local-transcriber/.pytest_cache/

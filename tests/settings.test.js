@@ -9,14 +9,13 @@ test("DeepSeek defaults use V4 Flash", () => {
     aiApiKey: "  example-key  ",
     aiBaseUrl: "https://api.example.com/v1",
     aiModel: "example-model",
-    supadataApiKey: "  example-supadata  ",
   });
 
   assert.equal(normalized.provider, "deepseek");
   assert.equal(normalized.aiBaseUrl, "https://api.deepseek.com");
   assert.equal(normalized.aiModel, "deepseek-v4-flash");
   assert.equal(normalized.aiApiKey, "example-key");
-  assert.equal(normalized.supadataApiKey, "example-supadata");
+  assert.equal("supadataApiKey" in normalized, false);
   assert.equal(
     settings.chatCompletionsUrl(),
     "https://api.deepseek.com/chat/completions",
@@ -29,7 +28,6 @@ test("legacy custom migration clears only the AI key and is idempotent", () => {
     aiApiKey: "custom-secret",
     aiBaseUrl: "https://api.example.com/v1",
     aiModel: "example-model",
-    supadataApiKey: " supadata-secret ",
   };
   const first = settings.migrateLegacyCustom(legacy);
 
@@ -38,7 +36,6 @@ test("legacy custom migration clears only the AI key and is idempotent", () => {
   assert.equal(first.settings.aiBaseUrl, settings.DEFAULTS.aiBaseUrl);
   assert.equal(first.settings.aiModel, settings.DEFAULTS.aiModel);
   assert.equal(first.settings.aiApiKey, "");
-  assert.equal(first.settings.supadataApiKey, "supadata-secret");
 
   const second = settings.migrateLegacyCustom(first.settings);
   assert.equal(second.migrated, false);
@@ -51,13 +48,16 @@ test("legacy custom migration clears only the AI key and is idempotent", () => {
   assert.equal(configuredDeepSeek.aiApiKey, "new-deepseek-key");
 });
 
-test("Supadata receives a canonical YouTube URL", () => {
+test("uses the canonical URL supplied by validated Bilibili context", () => {
   assert.equal(
-    settings.canonicalYouTubeUrl("ydTeb_I0b94"),
-    "https://www.youtube.com/watch?v=ydTeb_I0b94",
+    settings.canonicalVideoUrl({
+      provider: "bilibili",
+      canonicalUrl: "https://www.bilibili.com/video/BV1xx411c7mD?p=2",
+    }),
+    "https://www.bilibili.com/video/BV1xx411c7mD?p=2",
   );
   assert.throws(
-    () => settings.canonicalYouTubeUrl('"><script>'),
-    /Invalid YouTube video ID/,
+    () => settings.canonicalVideoUrl({ provider: "bilibili", canonicalUrl: "not-a-url" }),
+    /Invalid Bilibili canonical URL/,
   );
 });

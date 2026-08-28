@@ -7,10 +7,20 @@ repo_root="$(cd "$script_dir/.." && pwd)"
 check_script="$script_dir/check-release.sh"
 dist_dir="$repo_root/dist"
 
-command -v zip >/dev/null 2>&1 || {
-  printf 'Packaging failed: zip is required\n' >&2
+if ! command -v zip >/dev/null 2>&1 || \
+  ! command -v unzip >/dev/null 2>&1 || \
+  ! command -v shasum >/dev/null 2>&1; then
+  if command -v powershell.exe >/dev/null 2>&1; then
+    windows_packager="$script_dir/package-extension.ps1"
+    [[ -f "$windows_packager" ]] || {
+      printf 'Packaging failed: Windows packager is missing\n' >&2
+      exit 1
+    }
+    exec powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$windows_packager")"
+  fi
+  printf 'Packaging failed: zip, unzip, and shasum are required\n' >&2
   exit 1
-}
+fi
 
 release_files=()
 while IFS= read -r file; do
@@ -29,9 +39,9 @@ if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
 fi
 
 mkdir -p "$dist_dir"
-temporary_dir="$(mktemp -d "$dist_dir/.youtube-digest-package.XXXXXX")"
-temporary_zip="$temporary_dir/youtube-digest.zip"
-output_zip="$dist_dir/youtube-digest-v$version.zip"
+temporary_dir="$(mktemp -d "$dist_dir/.bilibili-digest-package.XXXXXX")"
+temporary_zip="$temporary_dir/bilibili-digest.zip"
+output_zip="$dist_dir/bilibili-digest-v$version.zip"
 
 cleanup() {
   if [[ -f "$temporary_zip" ]]; then

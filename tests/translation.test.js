@@ -51,9 +51,11 @@ function loadSidepanelHelpers({
       windows: { getCurrent: () => Promise.resolve({ id: 1 }) },
       tabs: { onUpdated: listeners, onActivated: listeners },
     },
-    YTD_SETTINGS: {},
+    BD_SETTINGS: {},
   };
   sandbox.globalThis = sandbox;
+  vm.runInNewContext(read("digest-request-gate.js"), sandbox);
+  vm.runInNewContext(read("digest-cache-policy.js"), sandbox);
   vm.runInNewContext(read("sidepanel.js"), sandbox);
   return sandbox.__YTD_TRANSCRIPT_TESTING__;
 }
@@ -84,7 +86,7 @@ function loadBackgroundHelpers({
       storage: {
         local: {
           setAccessLevel: () => Promise.resolve(),
-          get: async () => ({ ytd_settings: settings }),
+          get: async () => ({ bd_settings: settings }),
         },
       },
       action: { onClicked: listeners },
@@ -100,8 +102,8 @@ function loadBackgroundHelpers({
       },
       tabs: { onUpdated: listeners, onActivated: listeners },
     },
-    YTD_SETTINGS: {
-      STORAGE_KEY: "ytd_settings",
+    BD_SETTINGS: {
+      STORAGE_KEY: "bd_settings",
       normalize: (value) => value,
       chatCompletionsUrl: (baseUrl) => `${baseUrl}/chat/completions`,
     },
@@ -165,16 +167,21 @@ function streamingResponse(chunks, { ok = true, status = 200 } = {}) {
 const encode = (value) => new TextEncoder().encode(value);
 const nextTurn = () => new Promise((resolve) => setImmediate(resolve));
 
-test("Transcript header exposes and wires Original, Chinese, and bilingual modes", () => {
+test("字幕模式显示原文、中文和英文，并保持原有数据字段", () => {
   const html = read("sidepanel.html");
   const js = read("sidepanel.js");
-  assert.match(html, /data-transcript-mode="original"[\s\S]*?>Original</);
+  assert.match(html, /data-transcript-mode="original"[\s\S]*?>\u539f\u6587</);
   assert.match(html, /data-transcript-mode="zh"[\s\S]*?>\u4e2d\u6587</);
-  assert.match(html, /data-transcript-mode="bilingual"[\s\S]*?>\u53cc\u8bed</);
+  assert.match(html, /data-transcript-mode="en"[\s\S]*?>\u82f1\u6587</);
+  assert.doesNotMatch(html, /data-transcript-mode="bilingual"/);
+  assert.match(html, />完整字幕</);
+  assert.match(html, /id="copyTranscriptBtn">复制</);
+  assert.match(html, /id="exportTranscriptBtn">\s*导出/);
   assert.match(js, /handleTranscriptModeChange\(button\.dataset\.transcriptMode\)/);
   assert.match(js, /contentType: "transcriptBatch"/);
   assert.doesNotMatch(js, /English \+ Chinese/);
-  assert.match(js, /Original \(\$\{language\}\)/);
+  assert.match(js, /\u539f\u6587（\$\{language\}）/);
+  assert.match(js, /currentTranscriptMode === "original" \? "正在复制…"/);
 });
 
 test("semantic segmentation rebuilds sentences across caption boundaries", () => {
@@ -198,7 +205,7 @@ test("semantic segmentation rebuilds sentences across caption boundaries", () =>
   assert.equal(segments[1].start, 5);
 });
 
-test("a huge raw Supadata entry is split into seekable bounded segments", () => {
+test("a huge raw subtitle entry is split into seekable bounded segments", () => {
   const { groupTranscriptEntries } = loadSidepanelHelpers();
   const text = Array.from({ length: 900 }, (_, index) => `word${index}`).join(" ");
   const segments = groupTranscriptEntries([
@@ -253,48 +260,51 @@ test("structured translation batches align by stable ID and expose missing fallb
   );
   assert.equal(aligned[0].id, source[0].id);
   assert.equal(aligned[0].text, "");
-  assert.match(aligned[0].error, /unavailable/i);
+  assert.equal(aligned[0].error, "翻译不可用。");
   assert.equal(aligned[1].text, "\u7b2c\u4e8c\u4e2a\u5b8c\u6574\u53e5\u5b50\u3002");
 });
 
-test("translated-only omits English while bilingual renders aligned English and Chinese", () => {
+test("Chinese and English modes each render only their selected translation", () => {
   const { renderTranscriptSegmentContent } = loadSidepanelHelpers();
-  const segment = { id: "segment-0-0", text: "Original English sentence." };
-  const translatedOnly = renderTranscriptSegmentContent(
+  const segment = { id: "segment-0-0", text: "Original source sentence." };
+  const chinese = renderTranscriptSegmentContent(
     segment,
     "zh",
     "\u4e2d\u6587\u8bd1\u6587\u3002",
     "",
   );
-  const bilingual = renderTranscriptSegmentContent(
+  const english = renderTranscriptSegmentContent(
     segment,
-    "bilingual",
-    "\u4e2d\u6587\u8bd1\u6587\u3002",
+    "en",
+    "English translation.",
     "",
   );
-  assert.doesNotMatch(translatedOnly, /Original English sentence/);
-  assert.match(translatedOnly, /\u4e2d\u6587\u8bd1\u6587/);
-  assert.match(bilingual, /transcript-original/);
-  assert.match(bilingual, /Original English sentence/);
-  assert.match(bilingual, /\u4e2d\u6587\u8bd1\u6587/);
+  assert.doesNotMatch(chinese, /Original source sentence/);
+  assert.match(chinese, /\u4e2d\u6587\u8bd1\u6587/);
+  assert.doesNotMatch(english, /Original source sentence/);
+  assert.match(english, /English translation/);
+  assert.doesNotMatch(english, /transcript-original/);
 });
 
 test("subtitle formatting tags render in original and translated segment text", () => {
-  const { renderTranscriptSegmentContent } = loadSidepanelHelpers();
-  const html = renderTranscriptSegmentContent(
+  const { renderSubtitleInlineMarkup, renderTranscriptSegmentContent } = loadSidepanelHelpers();
+  const original = renderSubtitleInlineMarkup(
+    "Think <i>deeply</i>, <b>carefully</b>, and <u>clearly</u>.<br>Next line.",
+  );
+  const translated = renderTranscriptSegmentContent(
     {
       id: "segment-0-0",
       text: "Think <i>deeply</i>, <b>carefully</b>, and <u>clearly</u>.<br>Next line.",
     },
-    "bilingual",
+    "zh",
     "\u5b57\u5730<i>\u601d\u8003</i>\u7684\u3002<strong>\u91cd\u70b9</strong>",
     "",
   );
 
-  assert.match(html, /Think <i>deeply<\/i>/);
-  assert.match(html, /<b>carefully<\/b>/);
-  assert.match(html, /<u>clearly<\/u>\.<br>Next line/);
-  assert.match(html, /\u5b57\u5730<i>\u601d\u8003<\/i>\u7684\u3002<strong>\u91cd\u70b9<\/strong>/);
+  assert.match(original, /Think <i>deeply<\/i>/);
+  assert.match(original, /<b>carefully<\/b>/);
+  assert.match(original, /<u>clearly<\/u>\.<br>Next line/);
+  assert.match(translated, /\u5b57\u5730<i>\u601d\u8003<\/i>\u7684\u3002<strong>\u91cd\u70b9<\/strong>/);
 });
 
 test("subtitle markup renderer keeps attributed and arbitrary HTML escaped", () => {
@@ -312,10 +322,10 @@ test("subtitle markup renderer keeps attributed and arbitrary HTML escaped", () 
 test("background rejects unsupported language fallthrough and malformed batches", () => {
   const source = read("background.js");
   const { validateTranscriptBatchRequest } = loadBackgroundHelpers();
-  assert.match(source, /targetLanguage !== "zh"/);
+  assert.match(source, /targetLanguage !== "zh" && targetLanguage !== "en"/);
   assert.throws(
     () => validateTranscriptBatchRequest({ segments: [] }),
-    /1 to 4 segments/,
+    /字幕翻译需要 1 至 4 个片段/,
   );
   assert.throws(
     () =>
@@ -325,8 +335,94 @@ test("background rejects unsupported language fallthrough and malformed batches"
           { id: "duplicate", text: "second" },
         ],
       }),
-    /unique and stable/,
+    /字幕翻译片段 ID 必须唯一且稳定/,
   );
+});
+
+test("background translates Chinese transcript batches into English", async () => {
+  const helpers = loadBackgroundHelpers({
+    fetchImpl: async (url, options) => {
+      if (url.startsWith("chrome-extension://")) {
+        return { ok: true, text: async () => read("prompts/translation.md") };
+      }
+      const request = JSON.parse(options.body);
+      assert.match(request.messages[0].content, /English/);
+      return {
+        ok: true,
+        json: async () => ({
+          choices: [{
+            message: {
+              content: '{"segments":[{"id":"segment-0-0","text":"An English translation."}]}',
+            },
+          }],
+        }),
+      };
+    },
+  });
+
+  const result = await helpers.handleTranslateContent(
+    { segments: [{ id: "segment-0-0", text: "\u8fd9\u662f\u4e2d\u6587\u539f\u6587\u3002" }] },
+    "transcriptBatch",
+    "en",
+    "Video",
+  );
+  assert.equal(result.success, true);
+  assert.equal(result.translatedContent.segments[0].text, "An English translation.");
+});
+
+test("timestamped transcript output keeps semantic groups on separate lines", () => {
+  const { buildTimestampedTranscriptText } = loadSidepanelHelpers();
+  const text = buildTimestampedTranscriptText([
+    { start: 0, text: "First complete thought." },
+    { start: 65, text: "Second complete thought." },
+  ]);
+  assert.equal(
+    text,
+    "[0:00] First complete thought.\n[1:05] Second complete thought.",
+  );
+});
+
+test("overview output language follows the selected transcript target", () => {
+  const { getAnalysisOutputLanguage } = loadSidepanelHelpers();
+  assert.equal(getAnalysisOutputLanguage("zh"), "Simplified Chinese");
+  assert.equal(getAnalysisOutputLanguage("en"), "English");
+  assert.equal(
+    getAnalysisOutputLanguage("original"),
+    "the transcript's original language",
+  );
+});
+
+test("analysis prompt receives the same English target selected for the transcript", async () => {
+  const requests = [];
+  const helpers = loadBackgroundHelpers({
+    fetchImpl: async (url, options) => {
+      if (url.startsWith("chrome-extension://")) {
+        return { ok: true, text: async () => read("prompts/analysis.md") };
+      }
+      requests.push(JSON.parse(options.body));
+      return {
+        ok: true,
+        json: async () => ({
+          choices: [{
+            message: {
+              content: '{"chapters":[],"keyQuotes":[],"keyMoments":[]}',
+            },
+          }],
+        }),
+      };
+    },
+  });
+  const result = await helpers.handleAnalyzeTranscript(
+    "[0:00] \u8fd9\u662f\u4e2d\u6587\u539f\u6587\u3002",
+    "Video",
+    "Channel",
+    "Description",
+    10,
+    "English",
+  );
+
+  assert.equal(result.success, true);
+  assert.match(requests[0].messages[0].content, /in English/);
 });
 
 test("all AI product requests use DeepSeek non-thinking and JSON behavior", async () => {
@@ -424,7 +520,7 @@ test("provider idle silence aborts with a distinct Retry-able error", async () =
   const result = await request;
   assert.equal(result.success, false);
   assert.equal(result.code, "AI_IDLE_TIMEOUT");
-  assert.match(result.error, /inactive for 50 seconds.*Retry/i);
+  assert.equal(result.error, "DeepSeek 请求 50 秒无响应，请重试。");
   assert.equal(timers.activeCount(120_000), 0);
 });
 
@@ -468,7 +564,7 @@ test("blank-line keepalives cannot evade the provider hard cap", async () => {
   const result = await request;
   assert.equal(result.success, false);
   assert.equal(result.code, "AI_HARD_TIMEOUT");
-  assert.match(result.error, /120-second limit.*Retry/i);
+  assert.equal(result.error, "DeepSeek 请求超过 120 秒限制，请重试。");
   assert.equal(timers.activeCount(50_000), 0);
 });
 
@@ -492,7 +588,7 @@ test("provider response reader rejects bodies over 2 MiB", async () => {
   const result = await helpers.callAiTranslation("Translate.", "Hello.");
   assert.equal(result.success, false);
   assert.equal(result.code, "AI_RESPONSE_TOO_LARGE");
-  assert.match(result.error, /2 MiB limit/);
+  assert.match(result.error, /2 MiB 限制/);
 });
 
 test("DeepSeek retries one empty transcript JSON response without response_format", async () => {
@@ -530,6 +626,41 @@ test("DeepSeek retries one empty transcript JSON response without response_forma
   assert.equal(requests[0].max_tokens, 1536);
 });
 
+test("DeepSeek retries one malformed transcript JSON response", async () => {
+  const requests = [];
+  const helpers = loadBackgroundHelpers({
+    fetchImpl: async (url, options) => {
+      if (url.startsWith("chrome-extension://")) {
+        return { ok: true, text: async () => read("prompts/translation.md") };
+      }
+      requests.push(JSON.parse(options.body));
+      return {
+        ok: true,
+        json: async () => ({
+          choices: [{
+            message: {
+              content: requests.length === 1
+                ? '{"segments":[{"id":"segment-0-0","text":"A "broken" response."}]}'
+                : '{"segments":[{"id":"segment-0-0","text":"A repaired response."}]}',
+            },
+          }],
+        }),
+      };
+    },
+  });
+
+  const result = await helpers.handleTranslateContent(
+    { segments: [{ id: "segment-0-0", text: "原始字幕。" }] },
+    "transcriptBatch",
+    "en",
+    "Video",
+  );
+
+  assert.equal(result.success, true);
+  assert.equal(result.translatedContent.segments[0].text, "A repaired response.");
+  assert.equal(requests.length, 2);
+});
+
 test("translation message watchdog rejects, clears its timer, and ignores late replies", async () => {
   let timeoutCallback;
   let timeoutDelay;
@@ -556,7 +687,7 @@ test("translation message watchdog rejects, clears its timer, and ignores late r
   });
   assert.equal(timeoutDelay, 130_000);
   timeoutCallback();
-  await assert.rejects(request, /timed out after 130 seconds.*Retry/i);
+  await assert.rejects(request, /翻译请求在 130 秒后超时，请重试。/);
   assert.equal(clearCount, 1);
 
   resolveMessage({ success: true });

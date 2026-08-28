@@ -27,8 +27,13 @@ fail() {
 public_allowlist=(
   "manifest.json"
   "background.js"
+  "bilibili-adapter.js"
+  "digest-request-gate.js"
+  "digest-cache-policy.js"
   "settings.js"
   "content.js"
+  "offscreen.html"
+  "offscreen.js"
   "sidepanel.html"
   "sidepanel.css"
   "sidepanel.js"
@@ -47,13 +52,24 @@ public_allowlist=(
   "PRIVACY.md"
   "SECURITY.md"
   "LICENSE"
+  "install-local-transcriber.ps1"
+  "start-local-transcriber.cmd"
+  "local-transcriber/requirements.txt"
+  "local-transcriber/bilibili_transcriber/__init__.py"
+  "local-transcriber/bilibili_transcriber/server.py"
+  "local-transcriber/bilibili_transcriber/transcript.py"
 )
 
 required_public_files=(
   "manifest.json"
   "background.js"
+  "bilibili-adapter.js"
+  "digest-request-gate.js"
+  "digest-cache-policy.js"
   "settings.js"
   "content.js"
+  "offscreen.html"
+  "offscreen.js"
   "sidepanel.html"
   "sidepanel.css"
   "sidepanel.js"
@@ -65,6 +81,11 @@ required_public_files=(
   "PRIVACY.md"
   "SECURITY.md"
   "LICENSE"
+  "install-local-transcriber.ps1"
+  "start-local-transcriber.cmd"
+  "local-transcriber/requirements.txt"
+  "local-transcriber/bilibili_transcriber/server.py"
+  "local-transcriber/bilibili_transcriber/transcript.py"
 )
 
 for file in "${required_public_files[@]}"; do
@@ -227,7 +248,11 @@ for file in "${javascript_files[@]}"; do
 done
 
 if compgen -G "tests/*.test.js" >/dev/null; then
-  node --test tests/*.test.js
+  if [[ "$mode" == "--print-files" ]]; then
+    node --test tests/*.test.js >&2
+  else
+    node --test tests/*.test.js
+  fi
 fi
 
 if ((${#javascript_files[@]} > 0)); then

@@ -4,14 +4,13 @@
  * API keys are stored in chrome.storage.local by options.js. This file contains
  * defaults and validation only, so it is safe to publish.
  */
-var YTD_SETTINGS = (() => {
-  const STORAGE_KEY = "ytd_settings";
+var BD_SETTINGS = (() => {
+  const STORAGE_KEY = "bd_settings";
   const DEFAULTS = Object.freeze({
     provider: "deepseek",
     aiApiKey: "",
     aiBaseUrl: "https://api.deepseek.com",
     aiModel: "deepseek-v4-flash",
-    supadataApiKey: "",
   });
 
   function isLegacyCustom(input) {
@@ -28,10 +27,6 @@ var YTD_SETTINGS = (() => {
           : "",
       aiBaseUrl: DEFAULTS.aiBaseUrl,
       aiModel: DEFAULTS.aiModel,
-      supadataApiKey:
-        typeof input.supadataApiKey === "string"
-          ? input.supadataApiKey.trim()
-          : "",
     };
   }
 
@@ -46,12 +41,22 @@ var YTD_SETTINGS = (() => {
     return `${DEFAULTS.aiBaseUrl}/chat/completions`;
   }
 
-  function canonicalYouTubeUrl(videoId) {
-    const normalized = String(videoId || "").trim();
-    if (!/^[A-Za-z0-9_-]{6,20}$/.test(normalized)) {
-      throw new Error("Invalid YouTube video ID.");
+  function canonicalVideoUrl(video) {
+    const canonicalUrl = String(video?.canonicalUrl || "").trim();
+    try {
+      const url = new URL(canonicalUrl);
+      if (
+        video?.provider !== "bilibili" ||
+        url.protocol !== "https:" ||
+        url.hostname !== "www.bilibili.com" ||
+        !/^\/video\/BV[A-Za-z0-9]+\/?$/.test(url.pathname)
+      ) {
+        throw new Error("invalid");
+      }
+    } catch {
+      throw new Error("Invalid Bilibili canonical URL.");
     }
-    return `https://www.youtube.com/watch?v=${normalized}`;
+    return canonicalUrl;
   }
 
   return {
@@ -61,10 +66,10 @@ var YTD_SETTINGS = (() => {
     normalize,
     migrateLegacyCustom,
     chatCompletionsUrl,
-    canonicalYouTubeUrl,
+    canonicalVideoUrl,
   };
 })();
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = YTD_SETTINGS;
+  module.exports = BD_SETTINGS;
 }
